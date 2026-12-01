@@ -1365,6 +1365,17 @@ impl Site {
         Tasks::new(client)
     }
 
+    /// Borrows the finalized lane configuration without constructing a submission client.
+    pub(crate) fn task_retry(&self, lane: &str) -> Option<crate::tasks::TaskRetry> {
+        self.inner
+            .task_engine
+            .registry
+            .lanes()
+            .iter()
+            .find(|entry| entry.lane().as_str() == lane)
+            .map(crate::tasks::TaskLaneConf::retry_policy)
+    }
+
     pub(crate) fn task_metrics(&self) -> String {
         self.inner.task_engine.render_metrics()
     }

@@ -5,7 +5,7 @@ use std::time::Duration;
 use vyuh::prelude::*;
 use vyuh::tasks::{
     DEFAULT_TASK_LANE, TaskConf, TaskDefinition, TaskIdempotency, TaskLane, TaskLaneConf,
-    TaskOptions, TaskReceipt, TaskStatus, Tasks,
+    TaskOptions, TaskReceipt, TaskRetry, TaskStatus, Tasks,
 };
 
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
@@ -200,26 +200,39 @@ async fn assert_routed_result(
 
 async fn await_response(
     key: IdempotencyKey,
+    attempt: StepAttempt,
     continuation: Continuation<u32, u32>,
     _: Data<AwaitResponse>,
 ) -> Result<WorkState<u32>, WorkError> {
     if key.as_deref() != Some("response:✓") {
         return Err(WorkError::fail("Work did not receive its persisted key"));
     }
-    match continuation.into_parts() {
-        (None, _) => Ok(WorkState::suspend(7u32)?),
-        (Some(checkpoint), Some(response)) => Ok(WorkState::complete(checkpoint + response?)),
-        _ => Err(WorkError::fail("Missing response")),
+    match (
+        attempt.number(),
+        attempt.is_last(),
+        continuation.into_parts(),
+    ) {
+        (1, false, (None, None)) => Err(WorkError::retry("retry before checkpoint")),
+        (2, true, (None, None)) => Ok(WorkState::suspend(7u32)?),
+        (1, false, (Some(checkpoint), Some(response))) => {
+            Ok(WorkState::complete(checkpoint + response?))
+        }
+        _ => Err(WorkError::fail("Unexpected step attempt or continuation")),
     }
 }
 
-/// Verifies typed Work returns and persisted key extraction before and after resumption.
+/// Proves a Work handler sees attempts 1, 2, then 1 across retry, checkpoint, and resume.
 #[tokio::test]
 async fn direct_output_and_external_resume() -> Result<(), TestError> {
     let site = vyuh::Site::build(
-        vyuh::SiteConf::default()
-            .log_init(false)
-            .tasks(TaskConf::default().poll_interval(Duration::from_millis(10))),
+        vyuh::SiteConf::default().log_init(false).tasks(
+            TaskConf::default()
+                .lane(
+                    TaskLaneConf::new(DEFAULT_TASK_LANE, 1)
+                        .retry(TaskRetry::exponential(2, Duration::from_millis(1))),
+                )
+                .poll_interval(Duration::from_millis(10)),
+        ),
         bundles::bundle([
             __bundle_part_calculate(),
             bundles::work(
@@ -256,15 +269,53 @@ async fn direct_output_and_external_resume() -> Result<(), TestError> {
     );
     assert!(site.tasks().resume(suspended, 8u32).await?);
     wait_status(&site, suspended, TaskStatus::Succeeded).await?;
-    assert_eq!(
-        site.tasks()
-            .get(suspended)
-            .await?
-            .ok_or(TestError::Missing)?
-            .last_result::<u32>()?,
-        Some(Ok(15))
-    );
+    let task = site
+        .tasks()
+        .get(suspended)
+        .await?
+        .ok_or(TestError::Missing)?;
+    assert_eq!((task.attempts(), task.step_attempts()), (3, 1));
+    assert_eq!(task.last_result::<u32>()?, Some(Ok(15)));
     client.shutdown_and_wait().await;
+    Ok(())
+}
+
+/// An identical first claim is final only when routed to the one-attempt lane.
+#[tokio::test]
+async fn routed_final_attempt() -> Result<(), TestError> {
+    const ONCE: TaskLane = TaskLane::new("once");
+    async fn inspect(attempt: StepAttempt, _: Data<Calculate>) -> (i32, bool) {
+        (attempt.number(), attempt.is_last())
+    }
+    let site = Site::build(
+        SiteConf::default().log_init(false).tasks(
+            TaskConf::default()
+                .lane(
+                    TaskLaneConf::new(ONCE, 1)
+                        .retry(TaskRetry::exponential(1, Duration::from_millis(1))),
+                )
+                .poll_interval(Duration::from_millis(10)),
+        ),
+        bundles::bundle([bundles::work(inspect, TaskDefinition::new("inspect"))]),
+    )
+    .await?;
+    let runtime = vyuh::testing::TestSite::new(site.clone());
+    runtime.start_runtime().await?;
+    let tasks = site.tasks();
+    for (options, last) in [
+        (TaskOptions::new(), false),
+        (TaskOptions::new().lane(ONCE), true),
+    ] {
+        let id = tasks
+            .submit_with(Calculate(1), options)
+            .await?
+            .id()
+            .ok_or(TestError::Missing)?;
+        wait_status(&site, id, TaskStatus::Succeeded).await?;
+        let task = tasks.get(id).await?.ok_or(TestError::Missing)?;
+        assert_eq!(task.last_result::<(i32, bool)>()?, Some(Ok((1, last))));
+    }
+    runtime.shutdown_and_wait().await;
     Ok(())
 }
 
