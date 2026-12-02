@@ -55,13 +55,19 @@ error[E0599]: no function or associated item named `fail` found for struct `vyuh
   |                              ^^^^ function or associated item not found in `vyuh::prelude::FlowState`
   |
 note: if you're trying to build a new `vyuh::prelude::FlowState` consider using one of the following associated functions:
+      vyuh::prelude::FlowState::<T>::select
       vyuh::prelude::FlowState::<T>::all
       vyuh::prelude::FlowState::<T>::spawn
       vyuh::prelude::FlowState::<T>::spawn_with
-      vyuh::prelude::FlowState::<T>::complete
       and $N others
  --> src/tasks/flow/state.rs
   |
+  | /     pub fn select<C: Into<FlowAllIn>, S: Serialize>(
+  | |         branches: C,
+  | |         checkpoint: S,
+  | |     ) -> Result<Self, TaskRuntimeError> {
+  | |_______________________________________^
+...
   | /     pub fn all<C: Into<FlowAllIn>, S: Serialize>(
   | |         children: C,
   | |         checkpoint: S,
@@ -77,9 +83,6 @@ note: if you're trying to build a new `vyuh::prelude::FlowState` consider using 
   | |         options: TaskOptions,
   | |     ) -> Result<Self, TaskRuntimeError> {
   | |_______________________________________^
-...
-  |       pub fn complete(output: T) -> Self {
-  |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 error[E0599]: no variant or associated item named `retry` found for enum `vyuh::prelude::FlowError` in the current scope
  --> tests/ui/tasks/typed_invalid_decisions.rs:6:24
