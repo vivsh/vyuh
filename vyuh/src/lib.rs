@@ -61,7 +61,7 @@ pub use errors::{
 pub use file_storage::{
     DEFAULT_STORE, FileStorage, FileStorageError, FileStores, LocalStorage, NamedStoreConf,
     NginxConf, S3Conf, StorageBackend, StorageList, StorageName, StoragePage, StoreBackendConf,
-    StoreName, UploadConf,
+    StoreName, UploadConf, WriteMode,
 };
 pub use serde;
 pub use site::{PartialSite, Site, SiteBuilder, SiteConfig, SiteError};

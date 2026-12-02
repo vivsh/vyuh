@@ -10,7 +10,7 @@ repository = "https://github.com/vivsh/vyuh"
 documentation = "https://docs.rs/vyuh"
 
 [features]
-storage-s3 = ["dep:object_store"]
+storage-s3 = ["dep:object_store", "dep:async-trait"]
 storage-r2 = ["storage-s3"]
 default = []
 postgres = ["db_core/postgres"]
@@ -30,6 +30,7 @@ email = ["dep:lettre"]
 pravah = ["dep:pravah"]
 
 [dependencies]
+async-trait = { version = "0.1", optional = true }
 object_store = { version = "0.13.1", optional = true, default-features = false, features = ["aws", "tls-webpki-roots"] }
 cap-std = "3.4"
 cap-primitives = "3.4"

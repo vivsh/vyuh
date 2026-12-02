@@ -104,6 +104,8 @@ jobs:
         run: cargo test -p vyuh --no-default-features --features email,test-support --test email
       - name: Verify R2 opt-in without cloud credentials
         run: cargo test -p vyuh --no-default-features --features storage-r2 --test file_stores r2_feature_gate
+      - name: Verify conditional S3 and R2 publication
+        run: cargo test -p vyuh --no-default-features --features storage-r2 --lib s3::create::tests
       - name: Test MCP protocol and routing
         run: cargo test -p vyuh --no-default-features --features email,mcp --lib mcp::tests
 

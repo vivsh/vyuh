@@ -1,4 +1,4 @@
-use super::{FileStorageError, StorageBackend, StorageName, StorageReader, UploadConf};
+use super::{FileStorageError, StorageBackend, StorageName, StorageReader, UploadConf, WriteMode};
 use cap_std::{ambient_authority, fs::Dir};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncRead, AsyncWriteExt};
@@ -63,15 +63,13 @@ pub(super) async fn blocking<T: Send + 'static>(
         .map_err(std::io::Error::other)?
 }
 
-impl StorageBackend for LocalStorage {
-    async fn open(&self, name: &StorageName) -> Result<StorageReader, FileStorageError> {
-        Ok(Box::pin(self.file(name).await?.0))
-    }
-    /// Stage privately at the root, then publish using a directory-confined rename.
-    async fn write(
+impl LocalStorage {
+    /// A failed input never reaches publication. Create syncs the staged inode before linking it.
+    pub(super) async fn write_mode(
         &self,
         name: &StorageName,
         mut reader: impl AsyncRead + Unpin + Send,
+        mode: WriteMode,
     ) -> Result<(), FileStorageError> {
         let root = self.root.clone();
         let (dir, temp) = blocking(move || {
@@ -87,20 +85,52 @@ impl StorageBackend for LocalStorage {
         let mut file = tokio::fs::File::from_std(file);
         tokio::io::copy(&mut reader, &mut file).await?;
         file.flush().await?;
+        if mode == WriteMode::Create {
+            file.sync_all().await?;
+        }
         drop(file);
         let key = name.clone();
-        blocking(move || {
-            let key = Path::new(key.as_str());
-            if let Some(parent) = key.parent().filter(|p| !p.as_os_str().is_empty()) {
-                dir.create_dir_all(parent)?;
-            }
-            let src = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
-            dir.rename(src, &dir, key)?;
-            drop(path);
-            Ok(())
-        })
-        .await?;
-        Ok(())
+        let published =
+            blocking(move || publish(&dir, &path, Path::new(key.as_str()), mode)).await?;
+        published
+            .then_some(())
+            .ok_or(FileStorageError::AlreadyExists)
+    }
+}
+
+/// Return false only for a collision at the no-replace link itself, not a parent or staging error.
+fn publish(dir: &Dir, staged: &Path, key: &Path, mode: WriteMode) -> std::io::Result<bool> {
+    let parent = key.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        dir.create_dir_all(parent)?;
+    }
+    let src = staged.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+    if mode == WriteMode::Overwrite {
+        dir.rename(src, dir, key)?;
+    } else {
+        let dest = dir.open_dir(parent.unwrap_or(Path::new(".")))?;
+        let basename = key.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+        // Hold the same parent descriptor across publication and the durability barrier.
+        let sync = dest.open(".")?;
+        match dir.hard_link(src, &dest, basename) {
+            Ok(()) => sync.sync_all()?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+impl StorageBackend for LocalStorage {
+    async fn open(&self, name: &StorageName) -> Result<StorageReader, FileStorageError> {
+        Ok(Box::pin(self.file(name).await?.0))
+    }
+    async fn write(
+        &self,
+        name: &StorageName,
+        reader: impl AsyncRead + Unpin + Send,
+    ) -> Result<(), FileStorageError> {
+        self.write_mode(name, reader, WriteMode::Overwrite).await
     }
     async fn delete(&self, name: &StorageName) -> Result<(), FileStorageError> {
         let root = self.root.clone();

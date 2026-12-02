@@ -5,6 +5,15 @@ use tokio::io::AsyncRead;
 
 /// Bounded, asynchronous view of one stored object.
 pub type StorageReader = Pin<Box<dyn AsyncRead + Send>>;
+
+/// Publication policy for a complete object at an exact storage key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteMode {
+    /// Replace any previous object (the behavior of `FileStorage::write`).
+    Overwrite,
+    /// Publish only if absent, otherwise return `FileStorageError::AlreadyExists`.
+    Create,
+}
 /// Portable operations on a single runtime file store.
 pub trait StorageBackend: Send + Sync {
     /// Opens the complete object or returns a storage error.
@@ -80,11 +89,15 @@ impl FileStorage {
         name: &StorageName,
     ) -> Result<(), FileStorageError> {
         if let Some(bytes) = file.memory_bytes() {
-            return self.write_key(name, bytes).await;
+            return self.write_key(name, bytes, WriteMode::Overwrite).await;
         }
         let path = file.temp_path().ok_or(FileStorageError::NotConfigured)?;
-        self.write_key(name, tokio::fs::File::open(path).await?)
-            .await
+        self.write_key(
+            name,
+            tokio::fs::File::open(path).await?,
+            WriteMode::Overwrite,
+        )
+        .await
     }
     /// Returns an async reader for this object's bytes.
     pub async fn open(&self, name: impl AsRef<str>) -> Result<StorageReader, FileStorageError> {
@@ -101,7 +114,19 @@ impl FileStorage {
         name: impl AsRef<str>,
         reader: impl AsyncRead + Unpin + Send,
     ) -> Result<(), FileStorageError> {
-        self.write_key(&StorageName::new(name.as_ref())?, reader)
+        self.write_with_mode(name, reader, WriteMode::Overwrite)
+            .await
+    }
+
+    /// Publishes the complete reader using the given policy. Create never replaces a winner.
+    /// A lost commit acknowledgement is not proof of a conflict; reconcile using the key.
+    pub async fn write_with_mode(
+        &self,
+        name: impl AsRef<str>,
+        reader: impl AsyncRead + Unpin + Send,
+        mode: WriteMode,
+    ) -> Result<(), FileStorageError> {
+        self.write_key(&StorageName::new(name.as_ref())?, reader, mode)
             .await
     }
 
@@ -109,11 +134,15 @@ impl FileStorage {
         &self,
         name: &StorageName,
         reader: impl AsyncRead + Unpin + Send,
+        mode: WriteMode,
     ) -> Result<(), FileStorageError> {
         match &self.backend {
-            Backend::Local(store) => store.write(name, reader).await,
+            Backend::Local(store) => store.write_mode(name, reader, mode).await,
             #[cfg(feature = "storage-s3")]
-            Backend::S3(store) => store.write(name, reader).await,
+            Backend::S3(store) => match mode {
+                WriteMode::Overwrite => store.write(name, reader).await,
+                WriteMode::Create => store.create(name, reader).await,
+            },
         }
     }
     /// Removes the named object if present.

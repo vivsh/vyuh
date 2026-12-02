@@ -850,6 +850,9 @@ The site owns one immutable file-store registry. The selected default is a direc
 field; named access borrows a mount by name. Local stores confine operations to
 disjoint deployment-owned roots. Each optional S3-compatible mount owns one client.
 `storage-r2` enables the same backend as `storage-s3`; neither feature is on by default.
+Each cloud mount's ordinary and create-only SDK handles share one data connection
+pool and credential provider. Parts are staged with the ordinary handle; only
+the final create PUT or completion uses the conditional, non-retrying handle.
 Disk listing rescans the selected prefix subtree; its signed continuation belongs
 to the mount and query, not a site-owned listing index. S3 listing is unsupported.
 Request-scoped `Files` applies authorized delivery, byte ranges and trusted

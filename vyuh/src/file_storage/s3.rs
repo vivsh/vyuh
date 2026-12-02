@@ -1,14 +1,20 @@
 //! Shared S3-compatible client for AWS and Cloudflare R2.
+#[path = "s3_create.rs"]
+mod create;
+
 use super::{FileStorageError, S3Conf, StorageBackend, StorageName, StorageReader};
 use futures::TryStreamExt;
 use object_store::{
-    GetOptions, GetResult, ObjectStore, ObjectStoreExt, aws::AmazonS3Builder, path::Path,
+    GetOptions, GetResult, ObjectStore, ObjectStoreExt,
+    aws::{AmazonS3, AmazonS3Builder},
+    path::Path,
 };
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 pub(crate) struct S3Storage {
-    client: Arc<dyn ObjectStore>,
+    client: Arc<AmazonS3>,
+    create_client: AmazonS3,
     prefix: Option<StorageName>,
     pub(super) base_url: Option<String>,
 }
@@ -38,18 +44,20 @@ impl S3Storage {
         let mut client = credential_builder(conf.credential_env_prefix.as_deref())?
             .with_region(&conf.region)
             .with_bucket_name(&conf.bucket);
+        let mut local_http = false;
         if let Some(endpoint) = &conf.endpoint {
             let url = url::Url::parse(endpoint).map_err(|_| invalid("endpoint"))?;
-            let local = allow_http(&url).ok_or_else(|| invalid("endpoint"))?;
-            client = client.with_endpoint(endpoint).with_allow_http(local);
+            local_http = allow_http(&url).ok_or_else(|| invalid("endpoint"))?;
+            client = client.with_endpoint(endpoint).with_allow_http(local_http);
         }
-        let client = client.build().map_err(|_| {
+        let (client, create_client) = create::clients(client, local_http).map_err(|_| {
             crate::conf::ConfError::Other(
                 "could not initialize uploads.s3; check location and deployment credentials".into(),
             )
         })?;
         Ok(Self {
             client: Arc::new(client),
+            create_client,
             prefix: conf.prefix.clone(),
             base_url,
         })

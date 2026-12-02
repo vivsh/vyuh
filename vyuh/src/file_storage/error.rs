@@ -4,6 +4,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum FileStorageError {
+    /// The destination already existed when an atomic create was attempted.
+    #[error("a stored object already exists at the destination key")]
+    AlreadyExists,
     /// The selected store is not registered.
     #[error("unknown file store '{name}'")]
     UnknownStore { name: String },
@@ -45,6 +48,7 @@ pub enum FileStorageError {
 impl From<FileStorageError> for crate::Error {
     fn from(value: FileStorageError) -> Self {
         match value {
+            FileStorageError::AlreadyExists => crate::Error::conflict("File already exists"),
             FileStorageError::Upstream => crate::Error::unavailable("File storage unavailable"),
             FileStorageError::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound => {
                 crate::Error::not_found("File not found")

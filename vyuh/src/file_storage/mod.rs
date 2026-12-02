@@ -17,4 +17,4 @@ pub use config::{
 pub use error::FileStorageError;
 pub use local::LocalStorage;
 pub use path::StorageName;
-pub use storage::{FileStorage, StorageBackend, StorageReader};
+pub use storage::{FileStorage, StorageBackend, StorageReader, WriteMode};

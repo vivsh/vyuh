@@ -156,6 +156,42 @@ links; it does not publish files or grant access. Local directories must be
 owned by the deployment. Legacy repeated separators and dot components are
 normalized. Rename any legacy key with a `.vyuh-stage-` component before upgrading.
 
+### Publishing a stable work key
+
+`write(key, reader)` is shorthand for `write_with_mode(key, reader, WriteMode::Overwrite)`.
+Use `Create` when another worker may already have published a result:
+
+```rust
+use vyuh::{FileStorageError, WriteMode};
+
+match store.write_with_mode(key, reader, WriteMode::Create).await {
+    Ok(()) => { /* This write published the artifact. */ }
+    Err(FileStorageError::AlreadyExists) => {
+        let existing = store.open(key).await?;
+        // Validate the existing artifact before using it.
+    }
+    Err(error) => return Err(error.into()),
+}
+```
+
+Create does not reserve a key while generating bytes. The winner is decided
+at publication; failed input is never visible at the destination. On local
+storage the staged file is synced and hard-linked without replacement, then
+the destination directory is synced. The filesystem must support both
+operations. A directory-sync error after the link is not a conflict: the
+complete file may already be visible. Later deletes and overwrites remain
+possible. Key choice, validation and retry policy belong to the application.
+
+On S3/R2, `Create` sends `If-None-Match: *` on the final PUT or multipart
+completion. There is no existence probe. Inputs below 8 MiB use one PUT;
+larger inputs use sequential 8 MiB parts (at most 10,000 parts, or
+78.125 GiB per create). Only a destination 412 becomes `AlreadyExists`.
+A 409 or a lost acknowledgement is **not** proof that another writer won.
+Vyuh does not retry publication; reopen the key and validate its contents
+before deciding whether to retry. Configure incomplete-upload lifecycle
+cleanup for process loss or failed aborts. Other S3-compatible endpoints must
+honor conditional writes, including on multipart completion.
+
 ### Named stores and listing
 
 The top-level upload settings configure the store named `default`. To keep
