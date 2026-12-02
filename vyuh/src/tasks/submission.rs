@@ -255,6 +255,7 @@ pub(super) fn build_record(
 ) -> Result<TaskRecord, TaskRuntimeError> {
     let now = chrono::Utc::now();
     Ok(TaskRecord {
+        from_select: false,
         share_role: Default::default(),
         id: TaskId::new(uuid::Uuid::now_v7()),
         parent_id: None,

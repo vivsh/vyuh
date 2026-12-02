@@ -510,6 +510,14 @@ The `vyuh` crate is organized around these subsystems:
   pending when the terminal-child flush commits. Their next claim fetches terminal results in
   shared bounded current-read chunks, persists one ordered resume envelope, and
   clears the wait in that claim transaction. Reclaims reuse durable resume input.
+  A manual Flow's reusable `select` instead tags the existing wait counter and
+  stores ordered child IDs with offered flags. The winning child commits its indexed
+  result and flag together. Only the parent's next fenced decision reconciles
+  members and cancels omitted unfinished children; external cancellation does not
+  cascade. An open select is claimed from storage, not admitted from a sticky cache.
+  Nested selections arbitrate new keys in dependency rounds in the same flush
+  transaction. Competing reservations can deadlock; the whole flush retries at
+  normal poll pacing. Ordinary Work, spawn and all do not acquire select member locks.
   Ordinary tasks issue no additional SQL; join writes use narrow bulk patches.
   Fan-out outcomes use weighted FIFO flush capacity and existing uncommitted
   accounting; no fan-out-specific queue or scheduling loop is introduced.

@@ -57,9 +57,10 @@ pub(super) fn capability_error(
 ) -> Option<&'static str> {
     use crate::tasks::{TaskKind, TaskOutcome};
     match (kind, outcome) {
-        (TaskKind::Work, TaskOutcome::Spawn { .. } | TaskOutcome::All { .. }) => {
-            Some("Work tasks cannot spawn children")
-        }
+        (
+            TaskKind::Work,
+            TaskOutcome::Spawn { .. } | TaskOutcome::All { .. } | TaskOutcome::Select { .. },
+        ) => Some("Work tasks cannot spawn children"),
         (TaskKind::Flow, TaskOutcome::Retry { .. }) => Some("Flow handlers cannot request retry"),
         (_, TaskOutcome::Wait { topic, .. })
             if crate::tasks::publication::validate(topic).is_err() =>
@@ -98,7 +99,9 @@ pub(super) fn terminal_result(
 /// Derives work weight without introducing runner-owned lifecycle state.
 pub(crate) fn weight(outcome: &TaskOutcome) -> usize {
     match outcome {
-        TaskOutcome::All { children, .. } => children.len().saturating_add(1),
+        TaskOutcome::All { children, .. } | TaskOutcome::Select { children, .. } => {
+            children.len().saturating_add(1)
+        }
         _ => 1,
     }
 }
@@ -110,7 +113,12 @@ pub(crate) fn validate_turn(
     maximum: usize,
 ) -> Result<(), TaskRuntimeError> {
     if !commits.iter().any(|commit| {
-        commit.has_fanout() || matches!(commit.outcome(), Some(TaskOutcome::All { .. }))
+        commit.from_select()
+            || commit.has_fanout()
+            || matches!(
+                commit.outcome(),
+                Some(TaskOutcome::All { .. } | TaskOutcome::Select { .. })
+            )
     }) {
         return Ok(());
     }
@@ -124,6 +132,14 @@ pub(crate) fn validate_turn(
     let mut budget = batch.max(maximum.saturating_add(1));
     if commits.first().is_some_and(TaskCommit::has_fanout) {
         budget = budget.max(super::sharing::PUBLISH_WEIGHT);
+    }
+    if let Some(first) = commits.first().filter(|c| c.from_select()) {
+        budget = budget.max(
+            first
+                .flush_cost()
+                .0
+                .min(maximum.saturating_add(1 + 2 * super::select::LIMIT)),
+        );
     }
     if commits.len() > batch || weight > budget || fanout_bytes > super::sharing::FLUSH_FANOUT_BYTES
     {

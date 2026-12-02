@@ -414,6 +414,7 @@ pub(super) fn task_commits(
             );
             execution.metrics.outcome(result.record.name(), &outcome);
             TaskCommit::Outcome {
+                from_select: result.record.from_select,
                 fanout_bytes: crate::tasks::store::sharing::estimate(
                     result.record.share_role,
                     &outcome,

@@ -48,7 +48,7 @@ struct ParentWrite {
 }
 
 /// Reserves child keys in bulk; conflicts fail their parent without aborting siblings.
-pub(super) async fn prepare_children(
+pub(super) async fn prepare_children<const DEPENDENT: bool>(
     tx: &mut db::DbTransaction<'_>,
     rows: &[TaskRow],
     commands: &HashMap<TaskId, &TaskCommit>,
@@ -74,12 +74,12 @@ pub(super) async fn prepare_children(
         conflicts.extend(resolved.rejected);
         waits.retain(|wait| !conflicts.contains(&TaskId::new(wait.id)));
         stage_subscribers(tx, &resolved.rows, &mut waits, deliveries, now).await?;
-        deliveries.topics = resolved.topics;
+        deliveries.topics.extend(resolved.topics);
         return Ok((resolved.rows, conflicts, waits));
     }
     #[cfg(feature = "mysql")]
     let (mut children, found) =
-        reserve_children(tx, writes, now, batch_size, waits.is_empty()).await?;
+        reserve_children(tx, writes, now, batch_size, !DEPENDENT && waits.is_empty()).await?;
     #[cfg(any(feature = "postgres", feature = "sqlite"))]
     let (mut children, found) = super::held::children(tx, writes, now, batch_size).await?;
     conflicts.extend(found);
@@ -238,7 +238,7 @@ fn resolve_children(
 /// Operation-local accepted terminal outcomes and private memberships awaiting installation.
 #[derive(Default)]
 pub(super) struct Deliveries {
-    pub(super) parents: Vec<(TaskId, String)>,
+    pub(super) parents: Vec<(TaskId, TaskId, String)>,
     pub(super) publishers: Vec<shared::PageSource>,
     pub(super) deferred: Vec<crate::tasks::TaskLane>,
     topics: shared::Topics,
@@ -311,7 +311,7 @@ pub(super) fn queue_delivery(
     {
         deliveries
             .parents
-            .push((TaskId::new(parent), result.to_owned()));
+            .push((TaskId::new(row.id), TaskId::new(parent), result.to_owned()));
     }
     Ok(())
 }
@@ -410,7 +410,7 @@ pub(super) async fn finalize_admitted(
 #[allow(clippy::too_many_arguments)]
 async fn resume_parents(
     tx: &mut db::DbTransaction<'_>,
-    deliveries: Vec<(TaskId, String)>,
+    mut deliveries: Vec<(TaskId, TaskId, String)>,
     now: DateTime<Utc>,
     batch_size: usize,
     lanes: &mut HashSet<String>,
@@ -419,14 +419,19 @@ async fn resume_parents(
     tasks: &mut Vec<std::sync::Arc<TaskRecord>>,
     conf: &crate::tasks::TaskStoreConf,
 ) -> Result<(), TaskRuntimeError> {
-    let mut results = std::collections::BTreeMap::<TaskId, (usize, String)>::new();
-    for (parent, result) in deliveries {
-        let entry = results.entry(parent).or_insert((0, result));
-        entry.0 += 1;
-    }
-    let ids = results.keys().map(|id| id.into_uuid()).collect::<Vec<_>>();
+    // Keep terminal child identity until the locked parent tells us which wait it owns.
+    deliveries.sort_by_key(|(_, parent, _)| *parent);
+    let mut ids: Vec<_> = deliveries.iter().map(|(_, p, _)| p.into_uuid()).collect();
+    ids.dedup();
     for chunk in ids.chunks(batch_size) {
         let mut parents = load_parents(tx, chunk).await?;
+        let selects: Vec<_> = parents
+            .extract_if(.., |p| p.remaining_completions == super::super::select::TAG)
+            .map(|p| (p.id, p.lane_name))
+            .collect();
+        if !selects.is_empty() {
+            super::selection::wake(tx, selects, &deliveries, now, batch_size, lanes).await?;
+        }
         let joining = parents
             .iter()
             .filter(|parent| parent.remaining_completions > 0)
@@ -434,9 +439,12 @@ async fn resume_parents(
             .collect::<HashSet<_>>();
         let mut invalid = Vec::new();
         for parent in &mut parents {
-            let Some((count, result)) = results.remove(&TaskId::new(parent.id)) else {
+            let range = delivery_range(&deliveries, TaskId::new(parent.id));
+            let count = range.len();
+            let Some((_, _, result)) = deliveries.get_mut(range.start) else {
                 continue;
             };
+            let result = std::mem::take(result);
             deliver(parent, count, result, now, &mut invalid);
             if parent.status == TaskStatus::Pending.as_i16() {
                 lanes.insert(parent.lane_name.clone());
@@ -451,6 +459,15 @@ async fn resume_parents(
         self::clear(tx, &invalid, batch_size).await?;
     }
     Ok(())
+}
+
+/// Finds the terminal evidence for one locked parent without allocating a vector per group.
+pub(super) fn delivery_range(
+    rows: &[(TaskId, TaskId, String)],
+    id: TaskId,
+) -> std::ops::Range<usize> {
+    rows.partition_point(|(_, parent, _)| *parent < id)
+        ..rows.partition_point(|(_, parent, _)| *parent <= id)
 }
 
 /// Establishes fresh ownership only for a current, ownerless cached parent checkpoint.
@@ -673,6 +690,21 @@ pub(super) struct WaitWrite {
 }
 
 impl WaitWrite {
+    pub(super) fn select(
+        id: uuid::Uuid,
+        lane: &str,
+        members: &[super::super::select::Member],
+    ) -> Result<Self, TaskRuntimeError> {
+        Ok(Self {
+            id,
+            lane_name: lane.into(),
+            waiting_children: Some(serde_json::to_string(members)?),
+            remaining_completions: super::super::select::TAG,
+            status: TaskStatus::Suspended.as_i16(),
+            ready_at: None,
+        })
+    }
+
     pub(super) fn new(
         id: uuid::Uuid,
         lane: &str,

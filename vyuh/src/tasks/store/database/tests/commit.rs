@@ -107,6 +107,7 @@ fn missing() -> TaskRuntimeError {
 
 fn command(id: u128, outcome: TaskOutcome) -> TaskCommit {
     TaskCommit::Outcome {
+        from_select: false,
         fanout_bytes: None,
         node_id: uuid::Uuid::from_u128(100),
         attempts: 1,

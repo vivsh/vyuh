@@ -501,7 +501,7 @@ pub(super) fn claim_tasks_state(
     claims: &[LaneClaim],
     lease_duration: Duration,
     now: chrono::DateTime<chrono::Utc>,
-    deliveries: &mut Vec<(TaskId, String)>,
+    deliveries: &mut Vec<(TaskId, TaskId, String)>,
     undo: &mut Vec<TaskRecord>,
 ) -> Result<TaskPoll, TaskRuntimeError> {
     let conf = state
@@ -579,17 +579,18 @@ pub(super) fn commit_outcomes_state(
     commits: &[TaskCommit],
     now: chrono::DateTime<chrono::Utc>,
     undo: &mut Vec<TaskRecord>,
+    rejected: &mut Vec<TaskId>,
 ) -> Result<
     (
         Vec<TaskRecord>,
-        Vec<(TaskId, String)>,
-        Vec<(TaskId, workflow::TaskWait)>,
+        Vec<(TaskId, TaskId, String)>,
+        Vec<(TaskId, Option<workflow::TaskWait>)>,
         Vec<(TaskId, Option<Vec<u8>>)>,
     ),
     TaskRuntimeError,
 > {
     let (updates, children, deliveries, waits, topics) =
-        workflow::stage_outcomes(state, commits, now)?;
+        workflow::stage_outcomes(state, commits, now, rejected)?;
     for (index, task) in updates {
         let current = state.tasks.get_mut(index).ok_or_else(|| {
             TaskRuntimeError::TaskExecutionError("staged task disappeared".into())
@@ -682,7 +683,7 @@ pub(super) fn fail_exhausted(
     now: chrono::DateTime<chrono::Utc>,
     conf: &TaskStoreConf,
     retry: TaskRetry,
-    deliveries: &mut Vec<(TaskId, String)>,
+    deliveries: &mut Vec<(TaskId, TaskId, String)>,
     undo: &mut Vec<TaskRecord>,
 ) -> Result<(), TaskRuntimeError> {
     let mut candidates = due_indices(tasks, lane, now);
@@ -1041,7 +1042,8 @@ pub(super) fn apply_outcome(
         TaskOutcome::Suspend { state }
         | TaskOutcome::Wait { state, .. }
         | TaskOutcome::Spawn { state, .. }
-        | TaskOutcome::All { state, .. } => suspend(task, state),
+        | TaskOutcome::All { state, .. }
+        | TaskOutcome::Select { state, .. } => suspend(task, state),
         TaskOutcome::Sleep { state, delay } => sleep(task, state, delay, now)?,
         TaskOutcome::Retry { error } => retry(task, retry_policy, error, now)?,
         TaskOutcome::Fail { error } => fail(task, error, now),

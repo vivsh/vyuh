@@ -439,6 +439,8 @@ impl Default for TaskFilter {
 #[derive(Debug, Clone)]
 /// Persisted task state exposed through task inspection APIs.
 pub struct TaskRecord {
+    /// Invocation-local evidence bound to the claimed attempt, not authoritative membership.
+    pub(crate) from_select: bool,
     pub(crate) share_role: ShareRole,
     pub id: TaskId,
     pub parent_id: Option<TaskId>,

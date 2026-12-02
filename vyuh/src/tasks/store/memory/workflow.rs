@@ -101,6 +101,7 @@ pub(super) fn admit_committed(
         if task.kind == TaskKind::Flow
             && commits.iter().any(|commit| commit.task_id() == task.id)
             && !result.rejected.contains(&task.id)
+            && !matches!(state.waits.get(&task.id), Some(TaskWait::Select(_)))
         {
             result.tasks.push(Arc::new(task.clone()));
         }
@@ -148,8 +149,9 @@ fn run_turn(
     now: chrono::DateTime<chrono::Utc>,
     undo: &mut Vec<TaskRecord>,
 ) -> Result<(TaskPoll, CommitResult), TaskRuntimeError> {
+    let mut rejected = Vec::new();
     let (mut children, mut deliveries, waits, topics) =
-        commit_outcomes_state(state, commits, now, undo)?;
+        commit_outcomes_state(state, commits, now, undo, &mut rejected)?;
     let phases = state
         .lane_locks
         .iter()
@@ -178,11 +180,6 @@ fn run_turn(
     wake_lanes.extend(finalize_workflow(state, children, deliveries, now));
     workflow::clear_terminal(state, undo);
     reconcile_poll(state, &mut poll, &wake_lanes, &phases, now);
-    let rejected = commits
-        .iter()
-        .filter(|commit| !undo.iter().any(|task| task.id == commit.task_id()))
-        .map(|commit| commit.task_id())
-        .collect();
     poll.wake_lanes = wake_lanes.clone();
     Ok((
         poll,
@@ -209,7 +206,7 @@ fn complete_followers(
     state: &mut MemoryState,
     children: &mut Vec<TaskRecord>,
     undo: &[TaskRecord],
-    deliveries: &mut Vec<(TaskId, String)>,
+    deliveries: &mut Vec<(TaskId, TaskId, String)>,
     wake_lanes: &mut Vec<TaskLane>,
     now: chrono::DateTime<chrono::Utc>,
 ) {
@@ -285,7 +282,7 @@ fn deliver_page(
     publisher: TaskId,
     status: TaskStatus,
     result: &str,
-    deliveries: &mut Vec<(TaskId, String)>,
+    deliveries: &mut Vec<(TaskId, TaskId, String)>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
     let topic = sharing::topic(publisher);
@@ -309,7 +306,7 @@ fn deliver_page(
         state.topic_waits.remove(&row.id);
         sharing::complete(row, status, result, now);
         if let Some(parent) = row.parent_id {
-            deliveries.push((parent, result.to_owned()));
+            deliveries.push((row.id, parent, result.to_owned()));
         }
     }
     count > page
@@ -320,12 +317,13 @@ pub(super) fn stage_outcomes(
     state: &MemoryState,
     commits: &[TaskCommit],
     now: chrono::DateTime<chrono::Utc>,
+    rejected: &mut Vec<TaskId>,
 ) -> Result<
     (
         Vec<(usize, TaskRecord)>,
         Vec<TaskRecord>,
-        Vec<(TaskId, String)>,
-        Vec<(TaskId, workflow::TaskWait)>,
+        Vec<(TaskId, TaskId, String)>,
+        Vec<(TaskId, Option<workflow::TaskWait>)>,
         Vec<(TaskId, Option<Vec<u8>>)>,
     ),
     TaskRuntimeError,
@@ -336,23 +334,79 @@ pub(super) fn stage_outcomes(
     let mut waits = Vec::new();
     let mut topics = Vec::new();
     let mut seen = std::collections::HashSet::with_capacity(commits.len());
-    for commit in commits {
+    let affected = commits.iter().any(|c| {
+        matches!(c.outcome(), Some(TaskOutcome::Select { .. }))
+            || matches!(state.waits.get(&c.task_id()), Some(TaskWait::Select(_)))
+    });
+    let mut order = Vec::new();
+    if affected {
+        order = select_order(state, commits)?;
+    }
+    let mut dropped = std::collections::HashSet::new();
+    let mut obsolete = std::collections::HashSet::new();
+    for i in 0..commits.len() {
+        let commit = order
+            .get(i)
+            .copied()
+            .or_else(|| commits.get(i))
+            .ok_or_else(|| TaskRuntimeError::TaskExecutionError("Missing staged outcome".into()))?;
         if !seen.insert(commit.task_id()) {
             return Err(TaskRuntimeError::InvalidOptions(
                 "duplicate task outcome".into(),
             ));
         }
+        if dropped.contains(&commit.task_id()) {
+            if !commit.is_cancel() {
+                rejected.push(commit.task_id());
+            }
+            continue;
+        }
         if !memory_commit_allowed(state, commit, now)? {
+            rejected.push(commit.task_id());
             continue;
         }
         let Some((index, task)) = owned_task(state, commit)? else {
+            rejected.push(commit.task_id());
             continue;
         };
         let was_suspended = task.status == TaskStatus::Suspended;
+        let old = match state.waits.get(&task.id) {
+            Some(TaskWait::Select(old)) => old.as_slice(),
+            _ => &[],
+        };
+        let mut selection = None;
+        let replacement;
+        let command = if let Some(TaskOutcome::Select {
+            state: checkpoint,
+            children: proposed,
+        }) = commit.outcome()
+            && !task.cancelled
+            && task.kind == TaskKind::Flow
+        {
+            replacement = match select_writes(state, task.id, old, proposed) {
+                Ok((members, fresh)) => {
+                    selection = Some(members);
+                    replace_outcome(
+                        commit,
+                        TaskOutcome::All {
+                            state: checkpoint.clone(),
+                            children: fresh,
+                        },
+                    )
+                }
+                Err(e @ TaskRuntimeError::InvalidOptions(_)) => {
+                    replace_outcome(commit, TaskOutcome::fail(e.to_string()))
+                }
+                Err(e) => return Err(e),
+            };
+            &replacement
+        } else {
+            commit
+        };
         let task = staged_task(
             state,
             task,
-            commit,
+            command,
             now,
             &mut children,
             &mut deliveries,
@@ -365,14 +419,144 @@ pub(super) fn stage_outcomes(
         } else if was_suspended && task.cancelled {
             topics.push((task.id, None));
         }
-        if matches!(commit.outcome(), Some(TaskOutcome::All { .. }))
+        if task.status != TaskStatus::Suspended {
+            selection = None;
+        }
+        for member in old {
+            obsolete.insert((task.id, member.id));
+            if !task.cancelled
+                && !selection
+                    .as_ref()
+                    .is_some_and(|s| s.iter().any(|m| m.id == member.id))
+            {
+                let cancel = TaskCommit::Cancel { task_id: member.id };
+                if let Some((offset, row)) = owned_task(state, &cancel)? {
+                    dropped.insert(row.id);
+                    if row.status == TaskStatus::Suspended {
+                        topics.push((row.id, None));
+                    }
+                    let cancelled = staged_task(
+                        state,
+                        row,
+                        &cancel,
+                        now,
+                        &mut children,
+                        &mut deliveries,
+                        &mut topics,
+                    )?;
+                    updates.push((offset, cancelled));
+                }
+            }
+        }
+        if let Some(members) = selection {
+            waits.push((task.id, Some(TaskWait::Select(members))));
+        } else if matches!(commit.outcome(), Some(TaskOutcome::All { .. }))
             && task.status == TaskStatus::Suspended
         {
-            waits.push((task.id, workflow::prepared_wait(task.id, &children)));
+            waits.push((task.id, Some(workflow::prepared_wait(task.id, &children))));
+        } else if !old.is_empty() {
+            waits.push((task.id, None));
         }
         updates.push((index, task));
     }
+    if !obsolete.is_empty() {
+        deliveries.retain(|(child, parent, _)| !obsolete.contains(&(*parent, *child)));
+    }
     Ok((updates, children, deliveries, waits, topics))
+}
+
+/// Orders only overlapping select decisions: an outer owner's cancellation must win
+/// before a dropped nested Flow can apply its own child-side effects.
+fn select_order<'a>(
+    state: &MemoryState,
+    commits: &'a [TaskCommit],
+) -> Result<Vec<&'a TaskCommit>, TaskRuntimeError> {
+    let commands: HashMap<_, _> = commits.iter().map(|c| (c.task_id(), c)).collect();
+    let mut parent = HashMap::new();
+    for c in commits {
+        if let Some(TaskWait::Select(members)) = state.waits.get(&c.task_id()) {
+            for member in members {
+                if commands.contains_key(&member.id) {
+                    parent.insert(member.id, c.task_id());
+                }
+            }
+        }
+    }
+    let mut ordered = Vec::with_capacity(commits.len());
+    let mut placed = std::collections::HashSet::new();
+    for c in commits {
+        let mut chain = Vec::new();
+        let mut cursor = c;
+        while placed.insert(cursor.task_id()) {
+            chain.push(cursor);
+            let Some(next) = parent.get(&cursor.task_id()).and_then(|p| commands.get(p)) else {
+                break;
+            };
+            cursor = next;
+        }
+        ordered.extend(chain.into_iter().rev());
+    }
+    if ordered.len() != commits.len() {
+        return Err(TaskRuntimeError::InvalidOptions(
+            "duplicate task outcome".into(),
+        ));
+    }
+    Ok(ordered)
+}
+
+/// Checks authoritative membership before preparing new child identities.
+fn select_writes(
+    state: &MemoryState,
+    parent: TaskId,
+    old: &[crate::tasks::store::select::Member],
+    proposed: &[TaskWrite],
+) -> Result<(Vec<crate::tasks::store::select::Member>, Vec<TaskWrite>), TaskRuntimeError> {
+    let conf = state
+        .conf
+        .as_ref()
+        .ok_or_else(|| TaskRuntimeError::InvalidConfig("Store not initialized".into()))?;
+    crate::tasks::store::transitions::validate_group(proposed, conf)?;
+    let previous = old
+        .iter()
+        .map(|m| {
+            let child = state
+                .tasks
+                .iter()
+                .find(|r| r.id == m.id && r.parent_id == Some(parent))
+                .ok_or_else(|| {
+                    TaskRuntimeError::TaskExecutionError("Missing select member".into())
+                })?;
+            Ok((*m, child.name.as_str(), child.idempotency_key.as_deref()))
+        })
+        .collect::<Result<Vec<_>, TaskRuntimeError>>()?;
+    let (members, fresh, _) =
+        crate::tasks::store::select::reconcile(previous, proposed, conf.max_all_children)?;
+    Ok((members, fresh.into_iter().cloned().collect()))
+}
+
+/// Uses the original execution fence for the store-prepared transition.
+fn replace_outcome(commit: &TaskCommit, outcome: TaskOutcome) -> TaskCommit {
+    match commit {
+        TaskCommit::Outcome {
+            task_id,
+            node_id,
+            lane,
+            attempts,
+            owner_token,
+            fanout_bytes,
+            ..
+        } => TaskCommit::Outcome {
+            task_id: *task_id,
+            node_id: *node_id,
+            lane: *lane,
+            attempts: *attempts,
+            owner_token: owner_token.clone(),
+            from_select: commit.from_select(),
+            fanout_bytes: *fanout_bytes,
+            outcome,
+        },
+        TaskCommit::Cancel { task_id } => TaskCommit::Cancel { task_id: *task_id },
+    }
 }
 
 /// Advances at most one bounded set while the memory store owns the mutex.
@@ -436,7 +620,7 @@ fn staged_task(
     commit: &TaskCommit,
     now: chrono::DateTime<chrono::Utc>,
     children: &mut Vec<TaskRecord>,
-    deliveries: &mut Vec<(TaskId, String)>,
+    deliveries: &mut Vec<(TaskId, TaskId, String)>,
     topics: &mut Vec<(TaskId, Option<Vec<u8>>)>,
 ) -> Result<TaskRecord, TaskRuntimeError> {
     let conf = state
@@ -491,7 +675,7 @@ fn prepare_spawn(
     outcome: TaskOutcome,
     children: &mut Vec<TaskRecord>,
     now: chrono::DateTime<chrono::Utc>,
-    deliveries: &mut Vec<(TaskId, String)>,
+    deliveries: &mut Vec<(TaskId, TaskId, String)>,
     topics: &mut Vec<(TaskId, Option<Vec<u8>>)>,
 ) -> Result<TaskOutcome, TaskRuntimeError> {
     if let TaskOutcome::All {
@@ -529,7 +713,7 @@ fn prepare_spawn(
 /// Captures a terminal child result while its accepted transition is still available.
 pub(super) fn queue_delivery(
     task: &TaskRecord,
-    deliveries: &mut Vec<(TaskId, String)>,
+    deliveries: &mut Vec<(TaskId, TaskId, String)>,
 ) -> Result<(), TaskRuntimeError> {
     if let Some(parent) = task.parent_id
         && let Some(result) = crate::tasks::store::transitions::terminal_result(
@@ -537,7 +721,7 @@ pub(super) fn queue_delivery(
             task.last_result.as_deref(),
         )?
     {
-        deliveries.push((parent, result.to_owned()));
+        deliveries.push((task.id, parent, result.to_owned()));
     }
     Ok(())
 }
@@ -546,7 +730,7 @@ pub(super) fn queue_delivery(
 pub(super) fn finalize_workflow(
     state: &mut MemoryState,
     children: Vec<TaskRecord>,
-    deliveries: Vec<(TaskId, String)>,
+    deliveries: Vec<(TaskId, TaskId, String)>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<TaskLane> {
     let mut names = std::collections::HashSet::new();
@@ -554,14 +738,58 @@ pub(super) fn finalize_workflow(
         names.insert(child.lane.clone());
     }
     append_tasks(state, children);
-    for (id, (count, result)) in group_deliveries(deliveries) {
+    let mut selecting = HashMap::<TaskId, HashMap<TaskId, String>>::new();
+    let ordinary = deliveries
+        .into_iter()
+        .filter_map(|(child, parent, result)| {
+            if matches!(state.waits.get(&parent), Some(TaskWait::Select(_))) {
+                selecting.entry(parent).or_default().insert(child, result);
+                None
+            } else {
+                Some((child, parent, result))
+            }
+        });
+    let grouped = group_deliveries(ordinary);
+    for (id, finished) in selecting {
+        let Some(parent) = state
+            .tasks
+            .iter_mut()
+            .find(|r| r.id == id && !r.cancelled && r.status == TaskStatus::Suspended)
+        else {
+            continue;
+        };
+        if let Some(TaskWait::Select(members)) = state.waits.get_mut(&id) {
+            let outcome = crate::tasks::store::select::offer(id, members, |child| {
+                finished
+                    .get(&child)
+                    .map(|r| (TaskStatus::Succeeded, Some(r.as_str())))
+            });
+            if let Some(resume) = outcome.unwrap_or_else(|_| {
+                Some(crate::tasks::result::failure(
+                    id,
+                    "Invalid select member result".into(),
+                ))
+            }) {
+                parent.status = TaskStatus::Pending;
+                parent.resume_input = Some(resume);
+                parent.ready_at = Some(now);
+                parent.updated_at = now;
+                names.insert(parent.lane.clone());
+            }
+        }
+    }
+    for (id, (count, result)) in grouped {
         if let Some(parent) = state
             .tasks
             .iter_mut()
             .find(|task| task.id == id && !task.cancelled && task.status == TaskStatus::Suspended)
         {
-            if let Some(wait) = state.waits.get_mut(&id) {
-                let remaining = wait.remaining_completions.checked_sub(count);
+            if let Some(TaskWait::All {
+                remaining_completions,
+                ..
+            }) = state.waits.get_mut(&id)
+            {
+                let remaining = remaining_completions.checked_sub(count);
                 if remaining.is_none_or(|remaining| remaining < 0) {
                     parent.resume_input = Some(crate::tasks::store::transitions::failure(
                         id,
@@ -569,8 +797,8 @@ pub(super) fn finalize_workflow(
                     ));
                     state.waits.remove(&id);
                 } else {
-                    wait.remaining_completions = remaining.unwrap_or(0);
-                    if wait.remaining_completions > 0 {
+                    *remaining_completions = remaining.unwrap_or(0);
+                    if *remaining_completions > 0 {
                         continue;
                     }
                 }
@@ -593,13 +821,34 @@ pub(super) fn finalize_workflow(
 }
 
 fn group_deliveries(
-    deliveries: Vec<(TaskId, String)>,
+    deliveries: impl Iterator<Item = (TaskId, TaskId, String)>,
 ) -> std::collections::BTreeMap<TaskId, (i32, String)> {
     let mut grouped = std::collections::BTreeMap::new();
-    for (id, result) in deliveries {
+    for (_, id, result) in deliveries {
         grouped.entry(id).or_insert((0, result)).0 += 1;
     }
     grouped
+}
+
+/// On re-arm, already-terminal retained branches must be offered without another completion.
+fn offer_select(
+    state: &MemoryState,
+    parent: TaskId,
+    members: &mut [crate::tasks::store::select::Member],
+) -> Option<String> {
+    crate::tasks::store::select::offer(parent, members, |id| {
+        state
+            .tasks
+            .iter()
+            .find(|child| child.id == id && child.parent_id == Some(parent))
+            .map(|child| (child.status, child.last_result.as_deref()))
+    })
+    .unwrap_or_else(|_| {
+        Some(crate::tasks::result::failure(
+            parent,
+            "Invalid select member result".into(),
+        ))
+    })
 }
 
 /// Cancels only a newly proposed idle hook when finalization added ready work.
@@ -635,9 +884,12 @@ pub(super) fn reconcile_poll(
 }
 
 #[derive(Clone)]
-pub(super) struct TaskWait {
-    pub(super) children: Vec<TaskId>,
-    pub(super) remaining_completions: i32,
+pub(super) enum TaskWait {
+    All {
+        children: Vec<TaskId>,
+        remaining_completions: i32,
+    },
+    Select(Vec<crate::tasks::store::select::Member>),
 }
 
 /// Records only accepted group identities in submission order before authoritative installation.
@@ -654,7 +906,7 @@ pub(super) fn prepared_wait(parent: TaskId, children: &[TaskRecord]) -> TaskWait
         .filter(|child| child.parent_id == Some(parent))
         .map(|child| child.id)
         .collect::<Vec<_>>();
-    TaskWait {
+    TaskWait::All {
         remaining_completions,
         children,
     }
@@ -700,13 +952,39 @@ pub(super) fn prepare(
 /// Installs new waits only after all fallible turn operations have succeeded.
 pub(super) fn install(
     state: &mut MemoryState,
-    waits: Vec<(TaskId, TaskWait)>,
+    waits: Vec<(TaskId, Option<TaskWait>)>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<TaskLane> {
     let mut wake = Vec::new();
     for (id, wait) in waits {
-        if wait.remaining_completions == 0
-            && let Some(parent) = state.tasks.iter_mut().find(|task| task.id == id)
+        let Some(wait) = wait else {
+            state.waits.remove(&id);
+            continue;
+        };
+        let mut wait = wait;
+        if let TaskWait::Select(members) = &mut wait
+            && let Some(resume) = offer_select(state, id, members)
+            && let Some(parent) = state.tasks.iter_mut().find(|r| r.id == id)
+        {
+            parent.status = TaskStatus::Pending;
+            parent.resume_input = Some(resume);
+            parent.updated_at = now;
+            parent.ready_at = Some(now);
+            if let Some(lane) = state
+                .conf
+                .as_ref()
+                .and_then(|c| c.lanes.iter().find(|l| l.lane().as_str() == parent.lane))
+            {
+                wake.push(lane.lane());
+            }
+        }
+        if matches!(
+            wait,
+            TaskWait::All {
+                remaining_completions: 0,
+                ..
+            }
+        ) && let Some(parent) = state.tasks.iter_mut().find(|task| task.id == id)
         {
             parent.status = TaskStatus::Pending;
             parent.ready_at = Some(now);
@@ -726,10 +1004,21 @@ pub(super) fn install(
 /// Materializes only actually claimed parents, persisting input before returning snapshots.
 pub(super) fn materialize(state: &mut MemoryState, poll: &mut TaskPoll) {
     for snapshot in poll.lanes.iter_mut().flat_map(|lane| &mut lane.tasks) {
-        let Some(wait) = state.waits.remove(&snapshot.id) else {
+        if matches!(state.waits.get(&snapshot.id), Some(TaskWait::Select(_))) {
+            snapshot.from_select = true;
+            continue;
+        }
+        if !matches!(state.waits.get(&snapshot.id), Some(TaskWait::All { .. })) {
+            continue;
+        }
+        let Some(TaskWait::All {
+            children,
+            remaining_completions,
+        }) = state.waits.remove(&snapshot.id)
+        else {
             continue;
         };
-        let input = aggregate(state, snapshot.id, &wait);
+        let input = aggregate(state, snapshot.id, &children, remaining_completions);
         if let Some(parent) = state.tasks.iter_mut().find(|task| task.id == snapshot.id) {
             parent.resume_input = Some(input);
             *snapshot = parent.clone();
@@ -738,12 +1027,12 @@ pub(super) fn materialize(state: &mut MemoryState, poll: &mut TaskPoll) {
 }
 
 /// Borrows terminal member bytes in submission order without copying all results.
-fn aggregate(state: &MemoryState, parent: TaskId, wait: &TaskWait) -> String {
-    if wait.remaining_completions != 0 {
+fn aggregate(state: &MemoryState, parent: TaskId, children: &[TaskId], remaining: i32) -> String {
+    if remaining != 0 {
         return crate::tasks::store::transitions::failure(parent, "All claimed before completion");
     }
     let mut buffer = String::from("{\"Ok\":[");
-    for id in &wait.children {
+    for id in children {
         let child = state.tasks.iter().find(|task| task.id == *id);
         let result = child.and_then(|task| task.last_result.as_deref());
         let terminal = child

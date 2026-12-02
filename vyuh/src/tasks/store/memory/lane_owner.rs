@@ -22,7 +22,7 @@ pub(super) fn claim_owned_state(
     lane: &crate::tasks::TaskLaneConf,
     lease_duration: Duration,
     now: chrono::DateTime<chrono::Utc>,
-    deliveries: &mut Vec<(TaskId, String)>,
+    deliveries: &mut Vec<(TaskId, TaskId, String)>,
     undo: &mut Vec<TaskRecord>,
 ) -> Result<LanePoll, TaskRuntimeError> {
     let name = claim.lane.to_string();
@@ -73,7 +73,7 @@ pub(super) fn claim_owned_inner(
     lane: &crate::tasks::TaskLaneConf,
     lease_duration: Duration,
     now: chrono::DateTime<chrono::Utc>,
-    deliveries: &mut Vec<(TaskId, String)>,
+    deliveries: &mut Vec<(TaskId, TaskId, String)>,
     undo: &mut Vec<TaskRecord>,
 ) -> Result<LanePoll, TaskRuntimeError> {
     if !memory_owner(owner, runner_id, claim, lease_duration, now)? {
@@ -159,7 +159,7 @@ pub(super) fn memory_phase_poll(
     lane: &crate::tasks::TaskLaneConf,
     lease_duration: Duration,
     now: chrono::DateTime<chrono::Utc>,
-    deliveries: &mut Vec<(TaskId, String)>,
+    deliveries: &mut Vec<(TaskId, TaskId, String)>,
     undo: &mut Vec<TaskRecord>,
 ) -> Result<LanePoll, TaskRuntimeError> {
     let quiescent = claim
@@ -224,7 +224,7 @@ pub(super) fn memory_flush_poll(
     owner: &mut MemoryLaneLock,
     candidates: Vec<usize>,
     turn: &MemoryOwnerTurn<'_>,
-    deliveries: &mut Vec<(TaskId, String)>,
+    deliveries: &mut Vec<(TaskId, TaskId, String)>,
     undo: &mut Vec<TaskRecord>,
 ) -> Result<LanePoll, TaskRuntimeError> {
     if !owner.flushing && !memory_flush(&state.tasks, &candidates, turn.lane, turn.now)? {
@@ -335,7 +335,7 @@ pub(super) fn memory_claim(
     lane: &crate::tasks::TaskLaneConf,
     lease_duration: Duration,
     now: chrono::DateTime<chrono::Utc>,
-    deliveries: &mut Vec<(TaskId, String)>,
+    deliveries: &mut Vec<(TaskId, TaskId, String)>,
     undo: &mut Vec<TaskRecord>,
 ) -> Result<LanePoll, TaskRuntimeError> {
     let size = lane

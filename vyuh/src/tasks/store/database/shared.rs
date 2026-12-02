@@ -438,6 +438,15 @@ async fn lock_ids(
 
 /// Translates only the NOWAIT operation's native contention, not unrelated SQL errors.
 fn lock_error(error: db::DbError) -> TaskRuntimeError {
+    if nowait_conflict(&error) {
+        contention()
+    } else {
+        error.into()
+    }
+}
+
+/// Native contention is meaningful only at a statement which requested NOWAIT.
+pub(super) fn nowait_conflict(error: &db::DbError) -> bool {
     use std::error::Error as _;
     if let Some(db::sqlx::Error::Database(native)) = error
         .source()
@@ -445,19 +454,19 @@ fn lock_error(error: db::DbError) -> TaskRuntimeError {
     {
         #[cfg(feature = "postgres")]
         if native.code().as_deref() == Some("55P03") {
-            return contention();
+            return true;
         }
         #[cfg(feature = "mysql")]
         if native
             .try_downcast_ref::<db::sqlx::mysql::MySqlDatabaseError>()
             .is_some_and(|err| matches!(err.number(), 1205 | 3572))
         {
-            return contention();
+            return true;
         }
         #[cfg(feature = "sqlite")]
         let _ = native;
     }
-    error.into()
+    false
 }
 
 /// A shared terminal outcome supplies a result; a drainer refers to that immutable generation.
@@ -686,7 +695,7 @@ async fn publish_postgres(
     tx: &mut db::DbTransaction<'_>,
     results: PublisherResults,
     members: Vec<Subscriber>,
-    parents: &mut Vec<(TaskId, String)>,
+    parents: &mut Vec<(TaskId, TaskId, String)>,
     now: DateTime<Utc>,
 ) -> Result<(), TaskRuntimeError> {
     if members.is_empty() {
@@ -705,7 +714,7 @@ async fn publish_postgres(
 fn packed_subscribers(
     mut results: PublisherResults,
     mut members: Vec<Subscriber>,
-    parents: &mut Vec<(TaskId, String)>,
+    parents: &mut Vec<(TaskId, TaskId, String)>,
     now: DateTime<Utc>,
 ) -> Result<db::Statement, TaskRuntimeError> {
     // The existing publication budget bounds the number of publishers and each group
@@ -734,7 +743,7 @@ fn packed_subscribers(
             let output = outputs
                 .get(slot)
                 .ok_or_else(|| invariant("Shared result slot missing"))?;
-            parents.push((TaskId::new(parent), output.clone()));
+            parents.push((TaskId::new(id), TaskId::new(parent), output.clone()));
         }
         ids.push(id);
         member_slots.push(slot as i64 + 1);
@@ -762,7 +771,7 @@ async fn publish_rows(
     tx: &mut db::DbTransaction<'_>,
     results: PublisherResults,
     members: Vec<Subscriber>,
-    parents: &mut Vec<(TaskId, String)>,
+    parents: &mut Vec<(TaskId, TaskId, String)>,
     now: DateTime<Utc>,
 ) -> Result<(), TaskRuntimeError> {
     let mut writes = Vec::with_capacity(members.len());
@@ -771,7 +780,7 @@ async fn publish_rows(
             .get(&topic)
             .ok_or_else(|| invariant("Shared topic lost its result"))?;
         if let Some(parent) = parent {
-            parents.push((TaskId::new(parent), result.clone()));
+            parents.push((TaskId::new(id), TaskId::new(parent), result.clone()));
         }
         writes.push(SubscriberWrite {
             id,

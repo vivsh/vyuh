@@ -5,6 +5,176 @@ fn missing() -> TaskRuntimeError {
     TaskRuntimeError::TaskExecutionError("missing pipeline fixture".into())
 }
 
+/// Stable keyed branch identity is independent of per-declaration task UUID.
+fn keyed(name: &str, key: &str) -> TaskWrite {
+    let mut row = if name == "flow" {
+        flow_record()
+    } else {
+        record()
+    };
+    row.idempotency_key = Some(key.into());
+    row.idempotency_fingerprint = Some("test".into());
+    write(row)
+}
+
+/// Runs a real store selection through two claims, and leaves P and the loser running.
+async fn after_winner(
+    nested: bool,
+) -> Result<(MemoryTaskStore, uuid::Uuid, TaskRecord, TaskRecord), TestError> {
+    let (store, node, parent) = fixture().await?;
+    let a = keyed("workflow", "a");
+    let b = if nested {
+        write(flow_record())
+    } else {
+        keyed("workflow", "b")
+    };
+    let (aid, bid) = (a.record.id, b.record.id);
+    store
+        .commit_tasks(&[output(
+            &parent,
+            TaskOutcome::Select {
+                state: "0".into(),
+                children: vec![a, b],
+            },
+        )?])
+        .await?;
+    let _ = next(&store, node).await?;
+    let a = store.get_task(aid).await?.ok_or_else(missing)?;
+    let b = store.get_task(bid).await?.ok_or_else(missing)?;
+    store
+        .commit_tasks(&[output(&a, TaskOutcome::Complete)?])
+        .await?;
+    let resumed = next(&store, node).await?;
+    assert_eq!(resumed.id, parent.id);
+    assert_eq!(
+        resumed.resume_input.as_deref(),
+        Some(r#"{"Ok":[0,{"Ok":null}]}"#)
+    );
+    Ok((store, node, resumed, b))
+}
+
+/// A retained child finishing in the same flush as re-arm is offered exactly once in either order.
+#[tokio::test]
+async fn select_rearm_and_completion() -> Result<(), TestError> {
+    for reverse in [false, true] {
+        let (store, node, p, b) = after_winner(false).await?;
+        let proposal = keyed("workflow", "b");
+        let discarded = proposal.record.id;
+        let mut batch = vec![
+            output(
+                &p,
+                TaskOutcome::Select {
+                    state: "1".into(),
+                    children: vec![proposal],
+                },
+            )?,
+            output(
+                &b,
+                TaskOutcome::CompleteWith {
+                    output: "42".into(),
+                },
+            )?,
+        ];
+        if reverse {
+            batch.reverse();
+        }
+        store.commit_tasks(&batch).await?;
+        assert!(store.get_task(discarded).await?.is_none());
+        let p = next(&store, node).await?;
+        assert_eq!(p.resume_input.as_deref(), Some(r#"{"Ok":[0,{"Ok":42}]}"#));
+        assert_eq!(store.commit_tasks(&batch).await?.rejected.len(), 2);
+    }
+    Ok(())
+}
+
+/// Spawn and all arbitrate against the old branch's key before that branch is cancelled.
+#[tokio::test]
+async fn select_exit_checks_existing_hold() -> Result<(), TestError> {
+    for scalar in [true, false] {
+        let (store, _, p, b) = after_winner(false).await?;
+        let replacement = keyed("workflow", "b");
+        let proposed_id = replacement.record.id;
+        let outcome = if scalar {
+            TaskOutcome::Spawn {
+                state: "1".into(),
+                child: replacement,
+            }
+        } else {
+            TaskOutcome::All {
+                state: "1".into(),
+                children: vec![replacement],
+            }
+        };
+        store.commit_tasks(&[output(&p, outcome)?]).await?;
+        assert_eq!(
+            store.get_task(p.id).await?.ok_or_else(missing)?.status,
+            TaskStatus::Failed
+        );
+        assert!(store.get_task(b.id).await?.ok_or_else(missing)?.cancelled);
+        assert!(store.get_task(proposed_id).await?.is_none());
+    }
+    Ok(())
+}
+
+/// An accepted replacement cancels a dropped inner Flow before its output can cancel a grandchild.
+#[tokio::test]
+async fn select_nested_drop() -> Result<(), TestError> {
+    for reverse in [false, true] {
+        let (store, node, p, b) = after_winner(true).await?;
+        let c = keyed("workflow", "c");
+        let d = keyed("workflow", "d");
+        let (cid, did) = (c.record.id, d.record.id);
+        store
+            .commit_tasks(&[output(
+                &b,
+                TaskOutcome::Select {
+                    state: "0".into(),
+                    children: vec![c, d],
+                },
+            )?])
+            .await?;
+        let _ = next(&store, node).await?;
+        let d = store.get_task(did).await?.ok_or_else(missing)?;
+        store
+            .commit_tasks(&[output(&d, TaskOutcome::Complete)?])
+            .await?;
+        let b = next(&store, node).await?;
+        let fresh = keyed("workflow", "unused");
+        let fresh_id = fresh.record.id;
+        let mut batch = vec![
+            output(
+                &p,
+                TaskOutcome::All {
+                    state: "1".into(),
+                    children: vec![write(record())],
+                },
+            )?,
+            output(
+                &b,
+                TaskOutcome::Select {
+                    state: "1".into(),
+                    children: vec![fresh],
+                },
+            )?,
+        ];
+        if reverse {
+            batch.reverse();
+        }
+        store.commit_tasks(&batch).await?;
+        assert_eq!(
+            store.get_task(p.id).await?.ok_or_else(missing)?.status,
+            TaskStatus::Suspended
+        );
+        assert!(store.get_task(b.id).await?.ok_or_else(missing)?.cancelled);
+        assert_eq!(
+            store.get_task(cid).await?.ok_or_else(missing)?.status,
+            TaskStatus::Running
+        );
+        assert!(store.get_task(fresh_id).await?.is_none());
+    }
+    Ok(())
+}
+
 /// Creates a registered node and a pending Flow using the independent store API.
 async fn fixture() -> Result<(MemoryTaskStore, uuid::Uuid, TaskRecord), TestError> {
     let store = MemoryTaskStore::new(32, conf());
@@ -30,6 +200,7 @@ async fn next(store: &MemoryTaskStore, node: uuid::Uuid) -> Result<TaskRecord, T
 
 fn output(task: &TaskRecord, outcome: TaskOutcome) -> Result<TaskCommit, TaskRuntimeError> {
     Ok(TaskCommit::Outcome {
+        from_select: task.from_select,
         fanout_bytes: None,
         node_id: task.node_id.ok_or_else(missing)?,
         attempts: task.attempts,

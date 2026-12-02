@@ -458,6 +458,11 @@ impl<S: TaskStore + Send + Sync + 'static> TaskRunner<S> {
             budget
         };
         let mut weight = 0usize;
+        let budget = self
+            .output_buffer
+            .front()
+            .filter(|c| c.from_select())
+            .map_or(budget, |first| budget.max(first.flush_cost().0));
         let mut fanout_bytes = 0usize;
         let count = self
             .output_buffer
@@ -495,7 +500,10 @@ impl<S: TaskStore + Send + Sync + 'static> TaskRunner<S> {
             .iter()
             .map(|commit| match commit.outcome() {
                 Some(crate::tasks::TaskOutcome::Spawn { .. }) => 1,
-                Some(crate::tasks::TaskOutcome::All { children, .. }) => children.len(),
+                Some(
+                    crate::tasks::TaskOutcome::All { children, .. }
+                    | crate::tasks::TaskOutcome::Select { children, .. },
+                ) => children.len(),
                 _ => 0,
             })
             .sum::<usize>()

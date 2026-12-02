@@ -524,6 +524,31 @@ when a parent needs to wait for several children at once.
 contract, not a runtime waiting-on guard. Missing or no-longer-suspended parents
 do not receive a child's result. Value-only batch handlers cannot spawn children.
 
+## Wait for one child with `select`
+
+A manual Flow can return `FlowState::select((fetch, timer), checkpoint)?`. Use
+`Continuation<Checkpoint, (usize, Result<R, TaskFailure>)>`: the index identifies
+the winning branch, and the inner result distinguishes child success from failure
+or cancellation. For different output shapes, use `serde_json::Value` for `R`
+and decode the winner by index. If several results are available together, the
+lowest index wins; separate transactions need not finish in declaration order.
+
+Winning does **not** cancel the other children. To keep waiting for an existing
+child, return another select with the same handler and idempotency key. It keeps
+its original input, lane, and deadline; an already offered result is not offered
+again. Unkeyed inputs always start new work. When the parent commits its next
+decision, unfinished branches it omits are cancelled atomically. Cancellation
+cannot undo external effects. Switching to `spawn` or `all` does not adopt old
+branches: their held keys can still reject the replacement.
+
+Use one to 32 unshared branches (or the configured `max_all_children`, if
+smaller). Don't externally resume a parent waiting for children. Stop old
+workers before using select; don't downgrade with open select groups.
+
+For clustered selects, prefer PostgreSQL. Use SQLite with a single worker
+process. MySQL support remains experimental; on MariaDB, clustered selects
+that continually replace branches can make slow progress under concurrent writes.
+
 ## Parallel Children With `all`
 
 `FlowState::all(children, checkpoint)` atomically checkpoints a Flow and creates
@@ -1773,7 +1798,7 @@ and a complete `all` handler pair above.
   `all` joins.
   Optional Pravah graphs use the same runtime; graph parallelism is not automatically
   converted into durable `all` groups.
-- No first-completion `select` or per-child `all` options.
+- First-completion `select` is a manual Flow operation; it cannot adopt shared Work.
 - Child input types are registered, but their output types are not associated at
   compile time; a mismatched continuation result type fails decoding at runtime.
 - Result and resume envelopes are bounded to 32 KiB, including all joined results.

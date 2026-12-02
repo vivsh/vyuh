@@ -43,6 +43,33 @@ pub struct Tasks {
 }
 
 impl Tasks {
+    /// Applies the same type and routing resolution as spawn/all, with select-specific bounds.
+    pub(super) fn prepare_select(
+        &self,
+        inputs: &[(DataBox, TaskOptions)],
+        state: &str,
+    ) -> Result<super::TaskOutcome, TaskRuntimeError> {
+        let limit = self
+            .client
+            .registry
+            .config
+            .all_limit()
+            .min(super::store::select::LIMIT);
+        if inputs.is_empty() || inputs.len() > limit || inputs.iter().any(|(_, o)| o.shared) {
+            return Err(TaskRuntimeError::InvalidOptions(
+                "Select requires a bounded, nonempty set of unshared branches".into(),
+            ));
+        }
+        validate_payload(state, self.client.registry.config.payload_limit())?;
+        let children = inputs
+            .iter()
+            .map(|(i, o)| self.client.prepare_box_write(i, o))
+            .collect::<Result<_, _>>()?;
+        Ok(super::TaskOutcome::Select {
+            state: state.to_owned(),
+            children,
+        })
+    }
     /// Prepares an ordered child group without writing to the task store.
     pub(super) fn prepare_all(
         &self,

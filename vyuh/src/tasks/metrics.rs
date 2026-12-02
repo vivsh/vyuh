@@ -446,7 +446,8 @@ fn outcome_index(outcome: &TaskOutcome) -> usize {
         TaskOutcome::Suspend { .. }
         | TaskOutcome::Wait { .. }
         | TaskOutcome::Spawn { .. }
-        | TaskOutcome::All { .. } => 1,
+        | TaskOutcome::All { .. }
+        | TaskOutcome::Select { .. } => 1,
         TaskOutcome::Sleep { .. } => 2,
         TaskOutcome::Retry { .. } => 3,
         TaskOutcome::Fail { .. } => 4,

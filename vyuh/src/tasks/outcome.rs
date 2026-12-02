@@ -8,6 +8,11 @@ use std::time::Duration;
 /// Work returns [`super::WorkState`] and Flow returns [`super::FlowState`], not this store contract.
 #[derive(Debug, Clone)]
 pub enum TaskOutcome {
+    /// Arms or replaces one parent's reusable selection.
+    Select {
+        state: String,
+        children: Vec<super::TaskWrite>,
+    },
     /// Suspends this flow until every atomically created child becomes terminal.
     All {
         state: String,
@@ -81,7 +86,9 @@ pub(crate) fn normalize_outcome(
     error_limit: usize,
 ) -> TaskOutcome {
     match outcome {
-        TaskOutcome::Spawn { ref state, .. } | TaskOutcome::All { ref state, .. }
+        TaskOutcome::Spawn { ref state, .. }
+        | TaskOutcome::All { ref state, .. }
+        | TaskOutcome::Select { ref state, .. }
             if state.len() > payload_limit =>
         {
             TaskOutcome::fail("Task continuation state exceeded the configured limit")

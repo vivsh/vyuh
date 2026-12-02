@@ -440,6 +440,9 @@ impl DbTaskStore {
             ));
         }
         for row in &mut candidates {
+            if row.remaining_completions == crate::tasks::store::select::TAG {
+                continue;
+            }
             if let Some(membership) = row.waiting_children.take() {
                 waits.push((
                     crate::tasks::TaskId::new(row.id),

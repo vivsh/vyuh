@@ -56,6 +56,7 @@ pub(crate) fn page_size(bytes: usize) -> usize {
 pub(crate) fn drainer(publisher: TaskId, lane: String, now: DateTime<Utc>) -> TaskRecord {
     TaskRecord {
         id: TaskId::new(uuid::Uuid::now_v7()),
+        from_select: false,
         share_role: ShareRole::Drainer,
         name: DRAIN_NAME.into(),
         kind: crate::tasks::TaskKind::Work,

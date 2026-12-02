@@ -189,6 +189,9 @@ fn recovered_inputs(
         .iter()
         .filter_map(|previous| {
             let row = rows.get(&previous.id.into_uuid())?;
+            if row.remaining_completions == super::super::select::TAG {
+                return None;
+            }
             (((row.status == 1 && row.node_id == Some(*node))
                 || (row.kind == 1 && row.node_id.is_none() && row.status != 1))
                 && row.attempts == previous.attempts
@@ -325,7 +328,14 @@ async fn load_rows(
             use crate::db::backend::RowLockExt as _;
             query.for_update()
         };
-        for row in query.all::<TaskRow>().exec(&mut *tx).await? {
+        // Recovery can replay an explicit cancellation with no execution hint.
+        // Use the existing claim projection so terminal cleanup sees its actual wait.
+        for row in query
+            .all::<super::model::TaskClaimRow>()
+            .exec(&mut *tx)
+            .await?
+        {
+            let row = TaskRow::from(row);
             rows.insert(row.id, row);
         }
     }
@@ -401,7 +411,8 @@ fn recover_record(
             task_id: TaskId::new(row.id),
         });
     } else {
-        tasks.push(TaskRecord::try_from(row)?);
+        let snapshot = TaskRecord::try_from(row)?;
+        tasks.push(snapshot);
     }
     Ok(())
 }

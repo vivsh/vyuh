@@ -88,6 +88,7 @@ fn retirement_cutoff() {
 
 fn commit(task: &TaskRecord) -> Result<TaskCommit, TaskRuntimeError> {
     Ok(TaskCommit::Outcome {
+        from_select: false,
         fanout_bytes: None,
         node_id: task.node_id.ok_or_else(missing)?,
         task_id: task.id,
@@ -212,7 +213,7 @@ async fn reclaimed_join_reuses_input() -> Result<(), TestError> {
         parent.resume_input = None;
         state.waits.insert(
             original.id,
-            workflow::TaskWait {
+            workflow::TaskWait::All {
                 children: vec![child.id],
                 remaining_completions: 0,
             },
@@ -298,7 +299,7 @@ async fn claim_return_contract() -> Result<(), TestError> {
         state.tasks.extend([original.clone(), other, pending]);
         state.waits.insert(
             id,
-            workflow::TaskWait {
+            workflow::TaskWait::All {
                 children: vec![id],
                 remaining_completions: 0,
             },
@@ -310,14 +311,10 @@ async fn claim_return_contract() -> Result<(), TestError> {
     assert_preserved(&row, &original);
     assert_eq!(store.return_claims(None).await?, 1);
     let state = store.state.lock().await;
-    assert_eq!(state.waits.get(&id).ok_or_else(missing)?.children, vec![id]);
-    assert_eq!(
-        state
-            .waits
-            .get(&id)
-            .ok_or_else(missing)?
-            .remaining_completions,
-        0
+    assert!(
+        matches!(state.waits.get(&id), Some(workflow::TaskWait::All {
+        children, remaining_completions: 0,
+    }) if children.as_slice() == [id])
     );
     assert!(state.tasks.last().ok_or_else(missing)?.updated_at >= untouched);
     assert_eq!(state.tasks.last().ok_or_else(missing)?.node_id, None);
@@ -333,6 +330,7 @@ fn missing() -> TaskRuntimeError {
 fn record(node: uuid::Uuid) -> TaskRecord {
     let now = chrono::Utc::now();
     TaskRecord {
+        from_select: false,
         share_role: Default::default(),
         id: TaskId::new(uuid::Uuid::now_v7()),
         parent_id: None,

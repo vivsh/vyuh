@@ -81,6 +81,7 @@ async fn error_batch(_input: Data<super::super::Batch<DirectJob>>) -> Result<(),
 fn record<T: Serialize>(name: &str, input: &T) -> Result<Arc<TaskRecord>, TaskRuntimeError> {
     let now = chrono::Utc::now();
     Ok(Arc::new(TaskRecord {
+        from_select: false,
         share_role: Default::default(),
         id: TaskId::new(uuid::Uuid::now_v7()),
         parent_id: None,
@@ -311,6 +312,7 @@ async fn direct_registration_supports_typed_submit() -> Result<(), TestError> {
 
     store
         .commit_tasks(&[TaskCommit::Outcome {
+            from_select: false,
             fanout_bytes: None,
             node_id: uuid::Uuid::from_u128(1),
             attempts: store
@@ -726,6 +728,7 @@ async fn external_results_share_envelope() -> Result<(), TestError> {
             .await?;
         store
             .commit_tasks(&[TaskCommit::Outcome {
+                from_select: false,
                 fanout_bytes: None,
                 node_id: uuid::Uuid::from_u128(1),
                 attempts: store.get_task(id).await?.map_or(0, |task| task.attempts),
@@ -808,6 +811,7 @@ async fn suspend_fixture(store: &MemoryTaskStore, id: TaskId) -> Result<(), Test
         .await?;
     store
         .commit_tasks(&[TaskCommit::Outcome {
+            from_select: false,
             fanout_bytes: None,
             node_id: uuid::Uuid::from_u128(1),
             attempts: store.get_task(id).await?.map_or(0, |task| task.attempts),

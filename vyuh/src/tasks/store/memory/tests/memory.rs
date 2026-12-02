@@ -112,6 +112,7 @@ pub(crate) mod delivery;
 pub(crate) fn record() -> TaskRecord {
     let now = chrono::Utc::now();
     TaskRecord {
+        from_select: false,
         share_role: Default::default(),
         id: TaskId::new(uuid::Uuid::now_v7()),
         parent_id: None,
@@ -180,6 +181,7 @@ pub(crate) fn claim() -> LaneClaim {
 
 pub(crate) fn commit(id: TaskId, outcome: TaskOutcome) -> TaskCommit {
     TaskCommit::Outcome {
+        from_select: false,
         fanout_bytes: None,
         node_id: uuid::Uuid::from_u128(1),
         attempts: 1,

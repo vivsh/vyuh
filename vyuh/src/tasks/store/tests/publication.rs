@@ -56,6 +56,7 @@ pub(super) fn output(
     outcome: TaskOutcome,
 ) -> Result<TaskCommit, String> {
     Ok(TaskCommit::Outcome {
+        from_select: false,
         fanout_bytes: super::sharing::estimate(row.share_role, &outcome),
         node_id: row.node_id.ok_or("fixture was not claimed")?,
         task_id: row.id,

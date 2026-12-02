@@ -147,6 +147,11 @@ impl<'r> db::sqlx::FromRow<'r, db::Row> for StoreRow {
                 row, &mut 1,
             )?)),
             1 => Ok(Self::Snapshot(TaskRow::record_scan_ordered(row, &mut 2)?)),
+            6 => {
+                let mut task = TaskRow::record_scan_ordered(row, &mut 2)?;
+                task.remaining_completions = super::super::select::TAG;
+                Ok(Self::Snapshot(task))
+            }
             3 => Ok(Self::Candidate(TaskClaimRow::record_scan_ordered(
                 row, &mut 2,
             )?)),

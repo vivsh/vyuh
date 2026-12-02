@@ -35,6 +35,10 @@ enum FlowValue<T> {
         inputs: Vec<(DataBox, TaskOptions)>,
         state: String,
     },
+    Select {
+        inputs: Vec<(DataBox, TaskOptions)>,
+        state: String,
+    },
     Spawn {
         input: DataBox,
         state: String,
@@ -43,6 +47,24 @@ enum FlowValue<T> {
 }
 
 impl<T> FlowState<T> {
+    /// Checkpoints this Flow and waits for one terminal child, resuming with
+    /// `(index, Result<R, TaskFailure>)` inside the normal continuation result.
+    /// A subsequent select retains children with the same registered name and key,
+    /// including their original input and schedule. Unkeyed branches are always new.
+    /// Only an accepted parent decision cancels dropped unfinished siblings.
+    /// Checkpoint serialization can fail here. Empty groups, shared branches,
+    /// duplicate keys and sizes above 32 or the configured fan-out limit fail preparation.
+    pub fn select<C: Into<FlowAllIn>, S: Serialize>(
+        branches: C,
+        checkpoint: S,
+    ) -> Result<Self, TaskRuntimeError> {
+        Ok(Self {
+            inner: FlowValue::Select {
+                inputs: branches.into().inputs,
+                state: serde_json::to_string(&checkpoint)?,
+            },
+        })
+    }
     /// Attaches only invocation-local checkpoint bytes to a routing decision.
     #[cfg(feature = "pravah")]
     pub(in crate::tasks) fn work(
@@ -153,6 +175,7 @@ impl<T: Serialize + 'static> FlowState<T> {
             }
             FlowValue::Outcome(outcome) => FlowValue::Outcome(outcome),
             FlowValue::All { inputs, state } => FlowValue::All { inputs, state },
+            FlowValue::Select { inputs, state } => FlowValue::Select { inputs, state },
             FlowValue::Spawn {
                 input,
                 state,
@@ -188,6 +211,7 @@ impl FlowState {
             FlowValue::Complete(()) => Ok(TaskOutcome::Complete),
             FlowValue::Outcome(outcome) => Ok(outcome),
             FlowValue::All { inputs, state } => site.tasks().prepare_all(&inputs, &state),
+            FlowValue::Select { inputs, state } => site.tasks().prepare_select(&inputs, &state),
             FlowValue::Spawn {
                 input,
                 state,
@@ -210,6 +234,7 @@ impl FlowState {
             FlowValue::Complete(()) => Ok(TaskOutcome::Complete),
             FlowValue::Outcome(outcome) => Ok(outcome.clone()),
             FlowValue::All { inputs, state } => site.tasks().prepare_all(inputs, state),
+            FlowValue::Select { inputs, state } => site.tasks().prepare_select(inputs, state),
             FlowValue::Spawn {
                 input,
                 state,

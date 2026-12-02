@@ -94,6 +94,7 @@ async fn fenced_outputs(
     task: &crate::tasks::TaskRecord,
 ) -> Result<(), String> {
     let mut commit = crate::tasks::TaskCommit::Outcome {
+        from_select: false,
         fanout_bytes: None,
         node_id: old,
         task_id: original.id,
@@ -322,6 +323,7 @@ async fn measured_cycle(
         .and_then(|lane| lane.tasks.first())
         .ok_or("missing claim")?;
     let commit = crate::tasks::TaskCommit::Outcome {
+        from_select: false,
         fanout_bytes: None,
         node_id: node,
         task_id: task.id,

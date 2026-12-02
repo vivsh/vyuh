@@ -167,7 +167,8 @@ fn batch_safe(outcome: TaskOutcome) -> TaskOutcome {
         | TaskOutcome::Wait { .. }
         | TaskOutcome::Sleep { .. }
         | TaskOutcome::Spawn { .. }
-        | TaskOutcome::All { .. } => {
+        | TaskOutcome::All { .. }
+        | TaskOutcome::Select { .. } => {
             TaskOutcome::fail("Batch task handlers cannot suspend or sleep or spawn")
         }
         outcome => outcome,

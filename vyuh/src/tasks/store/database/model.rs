@@ -159,6 +159,7 @@ impl TryFrom<TaskRow> for TaskRecord {
 
     fn try_from(row: TaskRow) -> Result<Self, Self::Error> {
         Ok(Self {
+            from_select: row.remaining_completions == crate::tasks::store::select::TAG,
             id: crate::tasks::TaskId::new(row.id),
             parent_id: row.parent_id.map(crate::tasks::TaskId::new),
             root_id: row.root_id.map(crate::tasks::TaskId::new),

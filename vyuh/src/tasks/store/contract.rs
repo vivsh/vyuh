@@ -155,6 +155,8 @@ impl TaskPoll {
 pub enum TaskCommit {
     /// An execution output requires its original node, attempt and lane fencing.
     Outcome {
+        /// Hints that this fenced execution must reconcile an open select.
+        from_select: bool,
         /// Immutable admission hint; the store verifies authoritative role before publishing.
         fanout_bytes: Option<usize>,
         /// Node which owns the claimed execution.
@@ -178,6 +180,15 @@ pub enum TaskCommit {
 }
 
 impl TaskCommit {
+    pub(crate) fn from_select(&self) -> bool {
+        matches!(
+            self,
+            Self::Outcome {
+                from_select: true,
+                ..
+            }
+        )
+    }
     pub(crate) fn task_id(&self) -> TaskId {
         match self {
             Self::Outcome { task_id, .. } | Self::Cancel { task_id } => *task_id,
@@ -244,7 +255,18 @@ impl TaskCommit {
                 fanout_bytes: Some(bytes),
                 ..
             } => (super::sharing::PUBLISH_WEIGHT, *bytes),
-            Self::Outcome { outcome, .. } => (super::transitions::weight(outcome), 0),
+            Self::Outcome {
+                outcome,
+                from_select,
+                ..
+            } => {
+                let old = if *from_select {
+                    2 * super::select::LIMIT
+                } else {
+                    0
+                };
+                (super::transitions::weight(outcome).saturating_add(old), 0)
+            }
             Self::Cancel { .. } => (1, 0),
         }
     }

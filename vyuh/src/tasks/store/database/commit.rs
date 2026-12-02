@@ -1,5 +1,9 @@
 //! Fenced outcome acceptance, cancellation finalization, and atomic lifecycle commits.
 
+#[cfg(all(test, feature = "migrations", feature = "test-support"))]
+#[path = "tests/commit_trace.rs"]
+mod trace_tests;
+
 #[cfg(feature = "mysql")]
 use super::model::IdempotencyExpiryPatch;
 use super::model::TaskRow;
@@ -18,6 +22,15 @@ use crate::{
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+
+/// Effects staged under the caller's transaction, never acknowledged before commit.
+pub(super) type Staged = (
+    Vec<TaskRow>,
+    workflow::Deliveries,
+    Vec<workflow::WaitWrite>,
+    Vec<TaskId>,
+    Vec<std::sync::Arc<TaskRecord>>,
+);
 
 impl DbTaskStore {
     /// Changes only readiness in one statement, using the claim clock format on SQLite.
@@ -255,44 +268,84 @@ impl DbTaskStore {
                 .1
             }
         };
-        let publishers = accept_rows(&mut rows, &commands, &allowed)?;
+        let (publishers, selects) = accept_rows(&mut rows, &commands, &allowed)?;
         if publishers > 0 {
             verify_publisher_budget(publishers, self.commit_batch_size, conf.max_all_children)?;
         }
+        if selects {
+            // Only select flushes need the dependency-round scratch in their future.
+            return Box::pin(super::selection::stage(
+                self,
+                transaction,
+                rows,
+                commands,
+                conf,
+                now,
+            ))
+            .await;
+        }
         let mut deliveries = workflow::Deliveries::default();
-        let (children, conflicts, waits) = workflow::prepare_children(
+        let (children, waits) = self
+            .stage_round::<false>(
+                transaction,
+                &mut rows,
+                &mut commands,
+                conf,
+                now,
+                &mut deliveries,
+            )
+            .await?;
+        let rejected = commands.keys().copied().collect();
+        let tasks = flow_records(rows)?;
+        Ok((children, deliveries, waits, rejected, tasks))
+    }
+
+    /// Reserves fresh child identities before applying any accepted outcomes in this round.
+    pub(super) async fn stage_round<const DEPENDENT: bool>(
+        &self,
+        transaction: &mut db::DbTransaction<'_>,
+        rows: &mut [TaskRow],
+        commands: &mut HashMap<TaskId, &TaskCommit>,
+        conf: &crate::tasks::TaskStoreConf,
+        now: DateTime<Utc>,
+        deliveries: &mut workflow::Deliveries,
+    ) -> Result<(Vec<TaskRow>, Vec<workflow::WaitWrite>), TaskRuntimeError> {
+        let (children, conflicts, waits) = workflow::prepare_children::<DEPENDENT>(
             transaction,
-            &rows,
-            &commands,
+            rows,
+            commands,
             conf,
             now,
             super::queries::WRITE_CHUNK_SIZE,
-            &mut deliveries,
+            deliveries,
         )
         .await?;
         let mut topics = Vec::new();
         apply_owned_outcomes(
-            &mut rows,
-            &mut commands,
+            rows,
+            commands,
             &conflicts,
             conf,
             now,
             &mut topics,
-            &mut deliveries,
+            deliveries,
         )?;
-        self.update_idempotency_batch(transaction, &mut rows, conf, now)
+        self.update_idempotency_batch(transaction, rows, conf, now)
             .await?;
-        batch_update_rows(transaction, &rows, super::queries::WRITE_CHUNK_SIZE).await?;
+        batch_update_rows(transaction, rows, super::queries::WRITE_CHUNK_SIZE).await?;
         super::publication::store_changes(transaction, topics).await?;
-        let rejected = commands.keys().copied().collect();
-        let tasks = rows
-            .into_iter()
-            .filter(|row| row.kind == 1)
-            .map(TaskRecord::try_from)
-            .map(|record| record.map(std::sync::Arc::new))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((children, deliveries, waits, rejected, tasks))
+        Ok((children, waits))
     }
+}
+
+pub(super) fn flow_records(
+    rows: Vec<TaskRow>,
+) -> Result<Vec<std::sync::Arc<TaskRecord>>, TaskRuntimeError> {
+    rows.into_iter()
+        .filter(|row| row.kind == 1)
+        .map(TaskRecord::try_from)
+        .map(|record| record.map(std::sync::Arc::new))
+        .collect()
 }
 
 /// Bounds terminal publication on the cancellation-only bulk entrypoint too.
@@ -451,9 +504,10 @@ fn accept_rows(
     rows: &mut Vec<TaskRow>,
     commands: &HashMap<TaskId, &TaskCommit>,
     allowed: &HashSet<TaskId>,
-) -> Result<usize, TaskRuntimeError> {
+) -> Result<(usize, bool), TaskRuntimeError> {
     let mut error = None;
     let mut publishers = 0;
+    let mut selects = false;
     rows.retain_mut(|row| {
         let id = TaskId::new(row.id);
         let Some(commit) = commands.get(&id) else {
@@ -472,6 +526,8 @@ fn accept_rows(
                 .is_none_or(|lane| lane.as_str() == row.lane_name)
             && commit.accepts(status, row.node_id, row.attempts);
         if accepted {
+            selects |= commit.from_select()
+                || matches!(commit.outcome(), Some(TaskOutcome::Select { .. }));
             if row.share_role == crate::tasks::models::ShareRole::Publisher as i16
                 || (row.share_role == crate::tasks::models::ShareRole::Drainer as i16
                     && !commit.is_cancel())
@@ -499,7 +555,7 @@ fn accept_rows(
         }
         accepted
     });
-    error.map_or(Ok(publishers), Err)
+    error.map_or(Ok((publishers, selects)), Err)
 }
 
 /// Applies one lifecycle transition using statement time.
@@ -526,6 +582,11 @@ pub(super) fn apply_outcome(
             row.status = TaskStatus::Suspended.as_i16();
             row.state = Some(state.clone());
             row.ready_at = None;
+        }
+        TaskOutcome::Select { .. } => {
+            return Err(TaskRuntimeError::InvalidOptions(
+                "Select requires store reconciliation".into(),
+            ));
         }
         TaskOutcome::Sleep { state, delay } => {
             row.last_result = None;
@@ -856,7 +917,7 @@ pub(super) async fn batch_update_rows(
         .iter()
         .filter(|row| {
             matches!(row.status, 3 | 4)
-                && (row.waiting_children.is_some() || row.remaining_completions > 0)
+                && (row.waiting_children.is_some() || row.remaining_completions != 0)
         })
         .map(|row| row.id)
         .collect::<Vec<_>>();
@@ -1005,18 +1066,26 @@ fn row_sql(count: usize, owned: bool) -> String {
     } else {
         "t.status IN (0, 1, 2)".to_owned()
     };
+    let (extra, kind) = if owned {
+        ("", "1")
+    } else {
+        (
+            ", t.remaining_completions",
+            "CASE WHEN remaining_completions = -1 THEN 6 ELSE 1 END",
+        )
+    };
     format!(
         "WITH clock AS (SELECT CURRENT_TIMESTAMP AS now),
-         owned AS (SELECT {task_columns} FROM vyuh_tasks t
+         owned AS (SELECT {task_columns}{extra} FROM vyuh_tasks t
          WHERE {predicate} AND t.id IN ({parameters})
          ORDER BY t.id{exclusive})
          SELECT 0 AS turn_kind, now, {null_columns} FROM clock
-         UNION ALL SELECT 1 AS turn_kind, NULL, {columns} FROM owned ORDER BY turn_kind",
+         UNION ALL SELECT {kind} AS turn_kind, NULL, {columns} FROM owned ORDER BY turn_kind",
     )
 }
 
 /// Generates backend placeholders only; caller values are always bound parameters.
-fn parameter(index: usize) -> String {
+pub(super) fn parameter(index: usize) -> String {
     if cfg!(feature = "postgres") {
         format!("${index}")
     } else {

@@ -303,6 +303,7 @@ fn all_commit(
     children: Vec<TaskWrite>,
 ) -> TaskCommit {
     TaskCommit::Outcome {
+        from_select: false,
         fanout_bytes: None,
         node_id: node,
         attempts: parent.attempts,
