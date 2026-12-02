@@ -61,7 +61,16 @@ impl BundlePart {
             f.apply(op);
         } else {
             match &mut self.part {
-                BundlePartInner::Route(_, operation, _) => f.apply(operation),
+                BundlePartInner::Route(_, operation, _) => {
+                    let before = crate::routes::signed_uri::guarded(operation);
+                    f.apply(operation);
+                    if before != crate::routes::signed_uri::guarded(operation) {
+                        self.part = BundlePartInner::Error(BundleError::Config(format!(
+                            "route '{}': a metadata patch cannot change SignedUri enforcement",
+                            operation.name
+                        )));
+                    }
+                }
                 #[cfg(feature = "mcp")]
                 BundlePartInner::McpTool(registration) => f.apply(&mut registration.operation),
                 _ => {}
@@ -164,7 +173,25 @@ impl Bundle {
             return self;
         }
         let id = op.id;
-        let router = if op.path != "/" && op.path.ends_with('/') {
+        let signed = match crate::routes::signed_uri::guarded(&op) {
+            Ok(signed) => signed,
+            Err(reason) => {
+                self.errors.push(BundleError::Config(reason));
+                return self;
+            }
+        };
+        let router = if signed {
+            // Signed handlers verify the original path; do not redirect an unverified query.
+            if let Err(reason) = crate::routes::signed_uri::validate_template(&op.path) {
+                self.errors.push(BundleError::InvalidRoutePath {
+                    name: op.name,
+                    path: op.path,
+                    reason: reason.to_string(),
+                });
+                return self;
+            }
+            router
+        } else if op.path != "/" && op.path.ends_with('/') {
             router.route_layer(crate::slash::RouteSlashLayer::redirect())
         } else if !op.trim {
             router.route_layer(crate::slash::RouteSlashLayer::reject())
@@ -206,7 +233,27 @@ where
     op.returns
         .push(callables::ReturnSpec::error(405, "Method not allowed."));
 
-    let router = axum::routing::on(meta.methods.into(), handler);
+    let router = match crate::routes::signed_uri::guarded(&op) {
+        Ok(true) => {
+            op.returns.push(callables::ReturnSpec::error(
+                403,
+                "Invalid or expired signed URI.",
+            ));
+            axum::routing::on(
+                meta.methods.into(),
+                move |axum::extract::State(site), req| {
+                    crate::routes::signed_uri::dispatch(handler, site, req)
+                },
+            )
+        }
+        Ok(false) => axum::routing::on(meta.methods.into(), handler),
+        Err(reason) => {
+            return BundlePart {
+                operation: None,
+                part: BundlePartInner::Error(BundleError::Config(reason)),
+            };
+        }
+    };
     BundlePart {
         operation: None,
         part: BundlePartInner::Route(router, op, RouteMarker::Route),

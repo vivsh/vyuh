@@ -846,6 +846,25 @@ build. Redis, if added, uses Pub/Sub rather than Streams for this mechanism.
 
 ## Extension Rules
 
+The site owns one immutable file-store registry. The selected default is a direct
+field; named access borrows a mount by name. Local stores confine operations to
+disjoint deployment-owned roots. Each optional S3-compatible mount owns one client.
+`storage-r2` enables the same backend as `storage-s3`; neither feature is on by default.
+Disk listing rescans the selected prefix subtree; its signed continuation belongs
+to the mount and query, not a site-owned listing index. S3 listing is unsupported.
+Request-scoped `Files` applies authorized delivery, byte ranges and trusted
+Nginx handoff. The route registry owns the parsed public origin used by
+`site.routes().absolute_uri(...)` during requests or background work.
+
+Signed read routes opt in with a mandatory `SignedUri` argument. The route
+registry owns immutable purpose-derived active/fallback keys only for sites
+using signing. Issuance binds the configured origin, stable route name, exact
+encoded resource path and deadline; process-local operation IDs are not signed.
+Only guarded handlers verify the original request URI before extracting
+application arguments. A request-local proof avoids a second verification.
+This is independent of the authenticator's identity dispatch and of file
+delivery; neither a nonce store nor a global request verifier is involved.
+
 - Prefer adding behavior through bundles and typed subsystem registries.
 - Keep backend-specific behavior isolated behind backend cfgs.
 - Keep `mod.rs` files as module wiring and re-export surfaces.

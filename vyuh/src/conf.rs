@@ -102,7 +102,7 @@ pub enum DeploymentMode {
     Production,
 }
 
-fn default_secret_key() -> String {
+pub(crate) fn default_secret_key() -> String {
     format!(
         "dev-secret-{}-replace-before-production",
         env!("CARGO_PKG_NAME")
@@ -132,6 +132,10 @@ pub struct SiteConf {
     pub host: String,
 
     pub port: u16,
+
+    /// External HTTP(S) origin used by `site.routes().absolute_uri(...)`.
+    #[serde(default)]
+    pub public_origin: Option<String>,
 
     /// Public URL base used for bundle-owned `public/**` assets.
     #[serde(default = "default_static_url")]
@@ -221,6 +225,7 @@ impl Default for SiteConf {
             deployment: DeploymentMode::Development,
             host: "localhost".to_string(),
             port: 8080,
+            public_origin: None,
             static_url: default_static_url(),
             project_dir: project_dir().as_os_str().to_string_lossy().to_string(),
             database: Default::default(),
@@ -248,6 +253,11 @@ impl Default for SiteConf {
 }
 
 impl SiteConf {
+    /// Sets the public origin. Invalid values fail configuration validation.
+    pub fn public_origin(mut self, origin: impl Into<String>) -> Self {
+        self.public_origin = Some(origin.into());
+        self
+    }
     /// Returns an explicit configuration baseline for production deployments.
     pub fn production() -> Self {
         Self {
@@ -445,6 +455,11 @@ impl SiteConf {
 
         self.validate_required(&mut errors);
         self.validate_static_url(&mut errors);
+        if let Some(raw) = &self.public_origin
+            && let Err(error) = crate::routes::parse_public_origin(raw)
+        {
+            errors.push(error);
+        }
         self.validate_database(&mut errors);
         self.validate_paths(&mut errors);
         self.validate_auth(&mut errors);

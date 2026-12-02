@@ -190,7 +190,7 @@ async fn macro_less_upload(site: Site, form: MultipartMap) -> Result<Data<Upload
     let avatar = form.file("avatar")?;
     let saved = site.file_storage().save(avatar).await?;
     Ok(Data::new(UploadOut {
-        name: saved.name.to_string(),
+        name: saved.to_string(),
         size: avatar.size(),
         sniffed: avatar.sniffed_content_type().map(ToOwned::to_owned),
     }))
@@ -273,6 +273,7 @@ fn png_bytes() -> Vec<u8> {
 async fn upload_site() -> (vyuh::Site, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let conf = SiteConf {
+        public_origin: Some("https://[::1]:9443".into()),
         log_init: false,
         project_dir: dir.path().to_string_lossy().to_string(),
         uploads: UploadConf {
@@ -296,11 +297,343 @@ async fn upload_site() -> (vyuh::Site, tempfile::TempDir) {
             optional_upload,
             gallery_upload,
             macro_less_upload,
+            download,
         },
     )
     .await
     .unwrap();
     (site, dir)
+}
+
+/// Downloads an object using the same origin and storage APIs available in ordinary routes.
+#[bundles::route(path = "/download/{name}")]
+async fn download(
+    site: Site,
+    files: vyuh::routes::Files,
+    vyuh::routes::Path(name): vyuh::routes::Path<String>,
+) -> Result<vyuh::routes::FileResponse, Error> {
+    site.routes()
+        .absolute_uri("/download/")
+        .map_err(Error::other)?;
+    Ok(files
+        .serve(&StorageName::new(name)?)
+        .await?
+        .attachment("résumé.txt")?)
+}
+
+/// Verifies direct GET, HEAD, ranges and the route facade outside request extraction.
+#[tokio::test]
+async fn download_stored_bytes() {
+    let (site, _dir) = upload_site().await;
+    assert_eq!(
+        site.routes()
+            .absolute_uri("/a%20b/?v=1")
+            .unwrap()
+            .to_string(),
+        "https://[::1]:9443/a%20b/?v=1"
+    );
+    for invalid in [
+        "//other.test/path",
+        "https://other.test",
+        "/\\other",
+        "/a#b",
+        "/a\nb",
+    ] {
+        assert!(site.routes().absolute_uri(invalid).is_err());
+    }
+    let key = StorageName::new("sample").unwrap();
+    site.file_storage()
+        .write(&key, b"abcdef".as_slice())
+        .await
+        .unwrap();
+    let client = vyuh::testing::TestSite::new(site.clone());
+    let res = client
+        .get("/download/sample")
+        .header("x-vyuh-accel", "1")
+        .send()
+        .await
+        .assert_status(StatusCode::OK);
+    assert!(res.header("content-disposition").is_some());
+    assert_eq!(
+        res.header("content-type").and_then(|h| h.to_str().ok()),
+        Some("application/octet-stream")
+    );
+    assert_eq!(res.bytes().await.as_ref(), b"abcdef");
+    let res = client
+        .get("/download/sample")
+        .header("range", "bytes=1-3")
+        .send()
+        .await
+        .assert_status(StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        res.header("content-type").and_then(|h| h.to_str().ok()),
+        Some("application/octet-stream")
+    );
+    assert_eq!(res.bytes().await.as_ref(), b"bcd");
+    let res = client
+        .get("/download/sample")
+        .header("range", "bytes=-99")
+        .send()
+        .await
+        .assert_status(StatusCode::PARTIAL_CONTENT);
+    assert_eq!(res.bytes().await.as_ref(), b"abcdef");
+    client
+        .get("/download/sample")
+        .header("if-none-match", "*")
+        .send()
+        .await
+        .assert_status(StatusCode::NOT_MODIFIED);
+    let res = client
+        .request(axum::http::Method::HEAD, "/download/sample")
+        .send()
+        .await
+        .assert_status(StatusCode::OK);
+    assert_eq!(res.header("content-length").unwrap(), "6");
+    assert_eq!(
+        res.header("content-type").and_then(|h| h.to_str().ok()),
+        Some("application/octet-stream")
+    );
+    assert!(res.bytes().await.is_empty());
+    client
+        .get("/download/sample")
+        .header("range", "bytes=20-30")
+        .send()
+        .await
+        .assert_status(StatusCode::RANGE_NOT_SATISFIABLE);
+    site.file_storage().delete(&key).await.unwrap();
+    client
+        .get("/download/sample")
+        .send()
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
+    site.shutdown_and_wait().await;
+}
+
+/// Tests the actual peer, overwritten marker and authorization boundary without a proxy.
+#[tokio::test]
+async fn trusted_proxy_handoff_requires_authorized_handler() {
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    use tower::ServiceExt;
+    use vyuh::routes::{FileResponse, Files, Methods, RouteConf};
+
+    async fn private(_: vyuh::auth::AuthUser, files: Files) -> Result<FileResponse, Error> {
+        Ok(files.serve(&StorageName::new("missing")?).await?)
+    }
+    let protected = bundles::route(
+        private,
+        RouteConf {
+            name: "private".into(),
+            path: "/private".into(),
+            methods: Methods::GET,
+            trim: true,
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let conf = SiteConf::default()
+        .log_init(false)
+        .project_dir(dir.path().to_string_lossy())
+        .public_origin("https://example.test")
+        .uploads(UploadConf {
+            nginx: Some(vyuh::NginxConf {
+                internal_prefix: "/_files/".into(),
+                trusted_peers: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            }),
+            ..Default::default()
+        });
+    let site = Site::build(
+        conf,
+        bundles::bundle! {download}.merge(bundles::bundle([protected])),
+    )
+    .await
+    .unwrap();
+    for (path, peer, markers, status, redirect) in [
+        (
+            "/download/sample",
+            "127.0.0.1:80",
+            1,
+            StatusCode::OK,
+            Some("/_files/sample"),
+        ),
+        (
+            "/download/sample",
+            "127.0.0.1:80",
+            0,
+            StatusCode::NOT_FOUND,
+            None,
+        ),
+        (
+            "/download/sample",
+            "127.0.0.1:80",
+            2,
+            StatusCode::NOT_FOUND,
+            None,
+        ),
+        (
+            "/download/sample",
+            "192.0.2.1:80",
+            1,
+            StatusCode::NOT_FOUND,
+            None,
+        ),
+        (
+            "/private",
+            "127.0.0.1:80",
+            1,
+            StatusCode::UNAUTHORIZED,
+            None,
+        ),
+    ] {
+        let mut request = Request::get(path)
+            .extension(ConnectInfo(peer.parse::<std::net::SocketAddr>().unwrap()));
+        for _ in 0..markers {
+            request = request.header("x-vyuh-accel", "1");
+        }
+        let response = vyuh::testing::router(&site)
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response
+                .headers()
+                .get("x-accel-redirect")
+                .map(|v| v.to_str().unwrap()),
+            redirect
+        );
+    }
+}
+
+/// Exercises replacement, interrupted reads, empty objects and idempotent deletion.
+async fn storage_contract(site: &Site) {
+    use futures::stream;
+    use tokio::io::AsyncReadExt;
+    let store = site.file_storage();
+    let key =
+        StorageName::new(format!("contracts/{}/résumé %25.bin", uuid::Uuid::now_v7())).unwrap();
+    store.write(&key, &[][..]).await.unwrap();
+    let mut buf = Vec::new();
+    store
+        .open(&key)
+        .await
+        .unwrap()
+        .read_to_end(&mut buf)
+        .await
+        .unwrap();
+    assert!(buf.is_empty());
+    let bytes = vec![0x95u8; 9 * 1024 * 1024];
+    store.write(&key, bytes.as_slice()).await.unwrap();
+    let broken = tokio_util::io::StreamReader::new(stream::iter([
+        Ok(axum::body::Bytes::from(vec![1u8; 9 * 1024 * 1024])),
+        Err(std::io::Error::other("injected read failure")),
+    ]));
+    assert!(store.write(&key, broken).await.is_err());
+    // Cancel a non-rewindable replacement while it is waiting for more input.
+    let (started, polling) = tokio::sync::oneshot::channel();
+    let mut started = Some(started);
+    let input = tokio_util::io::StreamReader::new(stream::poll_fn(move |_| {
+        if let Some(tx) = started.take() {
+            let _ = tx.send(());
+        }
+        std::task::Poll::<Option<std::io::Result<axum::body::Bytes>>>::Pending
+    }));
+    tokio::select! {
+        result = store.write(&key, input) => panic!("pending write unexpectedly returned {result:?}"),
+        signal = polling => signal.unwrap(),
+    }
+    store
+        .open(&key)
+        .await
+        .unwrap()
+        .read_to_end(&mut buf)
+        .await
+        .unwrap();
+    assert_eq!(buf.as_slice(), bytes);
+    store.delete(&key).await.unwrap();
+    store.delete(&key).await.unwrap();
+    assert!(store.open(&key).await.is_err());
+}
+
+/// Local publication is atomic even if the replacement reader fails.
+#[tokio::test]
+async fn local_storage_contract() {
+    let (site, _dir) = upload_site().await;
+    storage_contract(&site).await;
+    site.shutdown_and_wait().await;
+}
+
+/// Runs the streaming contract against an explicitly selected disposable S3 service.
+#[cfg(feature = "storage-s3")]
+#[tokio::test]
+#[ignore = "requires VYUH_TEST_S3_ENDPOINT and a disposable vyuh-contract bucket"]
+async fn s3_storage_contract() {
+    let endpoint = std::env::var("VYUH_TEST_S3_ENDPOINT").unwrap();
+    let conf = SiteConf::default()
+        .log_init(false)
+        .public_origin("https://example.com")
+        .uploads(UploadConf {
+            s3: Some(vyuh::S3Conf {
+                credential_env_prefix: None,
+                bucket: "vyuh-contract".into(),
+                region: "us-east-1".into(),
+                endpoint: Some(endpoint),
+                prefix: Some(StorageName::new("test").unwrap()),
+            }),
+            ..Default::default()
+        });
+    let site = Site::build(conf, bundles::bundle! {download})
+        .await
+        .unwrap();
+    storage_contract(&site).await;
+    let key = StorageName::new(uuid::Uuid::now_v7().to_string()).unwrap();
+    site.file_storage()
+        .write(&key, b"abcdef".as_slice())
+        .await
+        .unwrap();
+    let client = vyuh::testing::TestSite::new(site.clone());
+    let path = format!("/download/{key}");
+    let res = client
+        .get(&path)
+        .header("range", "bytes=2-")
+        .send()
+        .await
+        .assert_status(StatusCode::PARTIAL_CONTENT);
+    assert_eq!(res.bytes().await.as_ref(), b"cdef");
+    let res = client
+        .request(axum::http::Method::HEAD, &path)
+        .send()
+        .await
+        .assert_status(StatusCode::OK);
+    assert_eq!(res.header("content-length").unwrap(), "6");
+    let etag = res.header("etag").unwrap().to_str().unwrap();
+    client
+        .get(&path)
+        .header("if-none-match", etag)
+        .send()
+        .await
+        .assert_status(StatusCode::NOT_MODIFIED);
+    site.file_storage().delete(&key).await.unwrap();
+    site.shutdown_and_wait().await;
+}
+
+/// All local operations resolve through the storage root even when a path contains symlinks.
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_outside_root() {
+    let (site, dir) = upload_site().await;
+    let root = dir.path().join("uploads");
+    std::fs::create_dir_all(&root).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("object"), b"private").unwrap();
+    std::os::unix::fs::symlink(other.path(), root.join("link")).unwrap();
+    let name = StorageName::new("link/object").unwrap();
+    let store = site.file_storage();
+    assert!(store.open(&name).await.is_err());
+    assert!(store.write(&name, b"replaced".as_slice()).await.is_err());
+    assert!(store.delete(&name).await.is_err());
+    assert_eq!(
+        std::fs::read(other.path().join("object")).unwrap(),
+        b"private"
+    );
 }
 
 #[tokio::test]

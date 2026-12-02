@@ -56,6 +56,15 @@ async fn error_report_middleware(State(site): State<Site>, req: Request, next: N
     };
     log_server_error(&report, &ctx);
     let mut rendered = site.inner.conf.errors.render(ctx, report).await;
+    if let Some(policy) = response
+        .headers()
+        .get(axum::http::header::CACHE_CONTROL)
+        .filter(|v| *v == "private, no-store")
+    {
+        rendered
+            .headers_mut()
+            .insert(axum::http::header::CACHE_CONTROL, policy.clone());
+    }
     for challenge in response
         .headers()
         .get_all(axum::http::header::WWW_AUTHENTICATE)
@@ -494,6 +503,16 @@ impl SiteBuilder {
         let mut effective_conf = self.conf.clone();
         effective_conf.auth = auth_conf.clone();
         effective_conf.validate_with_mail(self.mail_available())?;
+        let storage_dir = project_dir.clone();
+        let storage_conf = effective_conf.uploads.clone();
+        let storage_secret = effective_conf.secret_key.clone();
+        let file_storage = tokio::task::spawn_blocking(move || {
+            crate::FileStores::build(&storage_dir, &storage_conf, &storage_secret)
+        })
+        .await
+        .map_err(|e| {
+            conf::ConfError::Other(format!("file storage initialization failed: {e}"))
+        })??;
 
         let observability = Observability::new(self.conf.observability.clone());
         validate_observability_paths(&bundle, &observability)?;
@@ -551,8 +570,15 @@ impl SiteBuilder {
             .doc_engine
             .setup(&mut router, &bundle.ops, &auth_conf, &bundle.topology)?;
 
-        let route_registry = crate::routes::RouteRegistry::build(bundle.ops.values())
+        let mut route_registry = crate::routes::RouteRegistry::build(bundle.ops.values())
             .map_err(crate::bundles::BundleError::RouteRegistry)?;
+        route_registry.public_origin = self
+            .conf
+            .public_origin
+            .as_deref()
+            .map(crate::routes::parse_public_origin)
+            .transpose()?;
+        route_registry.configure_signing(&self.conf, authenticator.secret_ring())?;
         #[cfg(all(
             feature = "oauth-issue",
             any(feature = "postgres", feature = "mysql", feature = "sqlite")
@@ -716,6 +742,7 @@ impl SiteBuilder {
             .collect();
 
         let mut site = SiteInner {
+            file_storage,
             _logging_guard: logging_guard,
             project_dir,
             start_time: std::time::Instant::now(),
@@ -756,6 +783,7 @@ impl SiteBuilder {
 }
 
 struct SiteInner {
+    file_storage: crate::FileStores,
     start_time: std::time::Instant,
     project_dir: PathBuf,
     conf: SiteConf,
@@ -1253,13 +1281,9 @@ impl Site {
         self.inner.task_engine.has_tasks()
     }
 
-    /// Return the configured local file storage facade.
-    /// This is used by upload handlers to persist and address saved files.
-    pub fn file_storage(&self) -> crate::file_storage::LocalStorage {
-        crate::file_storage::LocalStorage::from_conf(
-            &self.inner.project_dir,
-            &self.inner.conf.uploads,
-        )
+    /// Borrows the default runtime file store or selects a named mount with `using`.
+    pub fn file_storage(&self) -> &crate::FileStores {
+        &self.inner.file_storage
     }
 
     /// Resolve a registered service by type.
@@ -1314,24 +1338,9 @@ impl Site {
         }
 
         if http.trace.enabled {
-            #[cfg(all(
-                feature = "oauth-issue",
-                any(feature = "postgres", feature = "mysql", feature = "sqlite")
-            ))]
-            if self.auth().oauth_issuer.is_some() {
-                router = router.layer(TraceLayer::new_for_http().make_span_with(|request: &Request| {
-                    tracing::debug_span!("request", method = %request.method(), path = %request.uri().path())
-                }));
-            } else {
-                router = router.layer(TraceLayer::new_for_http());
-            }
-            #[cfg(not(all(
-                feature = "oauth-issue",
-                any(feature = "postgres", feature = "mysql", feature = "sqlite")
-            )))]
-            {
-                router = router.layer(TraceLayer::new_for_http());
-            }
+            router = router.layer(TraceLayer::new_for_http().make_span_with(|request: &Request| {
+                tracing::debug_span!("request", method = %request.method(), path = %request.uri().path())
+            }));
         }
 
         if self.inner.observability.enabled() {

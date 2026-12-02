@@ -439,27 +439,53 @@ pub mod redirect {
 
 /// Binary file response with a known content type.
 pub struct FileResponse {
-    body: Body,
-    content_type: Cow<'static, str>,
+    pub(crate) response: Response,
 }
 
 impl FileResponse {
     pub fn new(body: Body, content_type: impl Into<Cow<'static, str>>) -> Self {
         Self {
-            body,
-            content_type: content_type.into(),
+            response: (
+                [(header::CONTENT_TYPE, content_type.into().into_owned())],
+                body,
+            )
+                .into_response(),
         }
+    }
+
+    /// Sets the display filename, rejecting path separators, controls and empty names.
+    pub fn attachment(mut self, name: &str) -> Result<Self, crate::FileStorageError> {
+        if name.is_empty() || name.contains(['/', '\\']) || name.chars().any(char::is_control) {
+            return Err(crate::FileStorageError::InvalidDisposition);
+        }
+        let encoded =
+            percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC);
+        let value = HeaderValue::from_str(&format!("attachment; filename*=UTF-8''{encoded}"))
+            .map_err(|_| crate::FileStorageError::InvalidDisposition)?;
+        self.response
+            .headers_mut()
+            .insert(header::CONTENT_DISPOSITION, value);
+        Ok(self)
+    }
+
+    /// Replaces only Content-Type. Use trusted, concrete media types, not an upload's claim.
+    pub fn content_type(mut self, value: &str) -> Result<Self, crate::FileStorageError> {
+        let invalid = || crate::FileStorageError::InvalidContentType;
+        let media = value.parse::<mime_guess::Mime>().map_err(|_| invalid())?;
+        if media.essence_str().contains('*') || value.bytes().any(|b| b.is_ascii_control()) {
+            return Err(invalid());
+        }
+        let header = HeaderValue::from_str(value).map_err(|_| invalid())?;
+        self.response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, header);
+        Ok(self)
     }
 }
 
 impl IntoResponse for FileResponse {
     fn into_response(self) -> Response {
-        (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, self.content_type.into_owned())],
-            self.body,
-        )
-            .into_response()
+        self.response
     }
 }
 

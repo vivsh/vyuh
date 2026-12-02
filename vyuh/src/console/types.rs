@@ -281,6 +281,7 @@ fn arg_part(part: &ArgPart) -> (String, Option<String>, Option<String>) {
         ArgPart::Optional(_) => ("optional".into(), None, None),
         ArgPart::Fallible(_) => ("fallible".into(), None, None),
         ArgPart::Zone => ("zone".into(), None, None),
+        ArgPart::SignedUri => ("signed_uri".into(), None, None),
         ArgPart::Ignore | ArgPart::Authentication => ("runtime".into(), None, None),
         #[cfg(feature = "mcp")]
         ArgPart::RawRequest => ("raw request".into(), None, None),
@@ -496,6 +497,7 @@ impl ConfigOut {
             site: SiteConfigOut {
                 host: conf.host.clone(),
                 port: conf.port,
+                public_origin: conf.public_origin.clone(),
                 static_url: conf.static_url.clone(),
                 project_dir: conf.project_dir.clone(),
                 timezone: conf.tz.clone().unwrap_or_else(|| "UTC".to_string()),
@@ -549,8 +551,19 @@ impl ConfigOut {
                 pgnotify_reconnect_max_ms: conf.emitters.pgnotify_reconnect_max_ms,
             },
             uploads: UploadConfigOut {
-                dir: conf.uploads.dir.clone(),
-                base_url: conf.uploads.base_url.clone(),
+                default_store: site.file_storage().name().as_str().into(),
+                stores: site
+                    .file_storage()
+                    .mounts()
+                    .map(|s| {
+                        let backend = match s.backend() {
+                            crate::file_storage::storage::Backend::Local(_) => "local",
+                            #[cfg(feature = "storage-s3")]
+                            crate::file_storage::storage::Backend::S3(_) => "s3",
+                        };
+                        (s.name().as_str().to_owned(), backend)
+                    })
+                    .collect(),
                 temp_dir: conf.uploads.temp_dir.clone(),
                 max_request_bytes: conf.uploads.max_request_bytes,
                 max_file_bytes: conf.uploads.max_file_bytes,
@@ -594,6 +607,7 @@ impl ConfigOut {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SiteConfigOut {
+    pub public_origin: Option<String>,
     pub host: String,
     pub port: u16,
     pub static_url: String,
@@ -707,8 +721,8 @@ pub struct EmitterConfigOut {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct UploadConfigOut {
-    pub dir: String,
-    pub base_url: Option<String>,
+    pub default_store: String,
+    pub stores: std::collections::BTreeMap<String, &'static str>,
     pub temp_dir: Option<String>,
     pub max_request_bytes: u64,
     pub max_file_bytes: u64,

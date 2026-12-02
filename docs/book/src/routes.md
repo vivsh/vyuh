@@ -198,6 +198,9 @@ Both directions live on `site.routes()`:
 
 ```rust
 let url = site.routes().reverse_url("note", &[("id", "42")]);
+if let Some(path) = url {
+    let external = site.routes().absolute_uri(&path)?;
+}
 let operation_id = site.routes().resolve_url(HttpMethod::GET, "/notes/42");
 ```
 
@@ -228,6 +231,71 @@ metadata.
 Site-wide transport middleware such as request IDs, panic catching, tracing,
 compression, CORS, timeouts, body limits, and security headers is
 configured through `SiteConf::http(...)`; see [Middlewares](middlewares.md).
+
+## Sharing a read route
+
+Declare a required `SignedUri` argument on an explicit GET handler. It is a
+bearer grant, not an identity: add `AuthUser` or `Permit` when both are required.
+For example, the application can share report metadata without serving any file:
+
+```rust
+#[bundles::route(path = "/reports/{id}")]
+async fn shared_report(_: SignedUri, Path(id): Path<i64>, reports: Reports)
+    -> Result<Json<ReportSummary>, Error> {
+    Ok(Json(reports.get_shareable_summary(id).await?))
+}
+let bundle = bundles::bundle! { shared_report }.with_prefix("/shared");
+```
+
+Equivalent direct registration, using the same function without the attribute:
+
+```rust
+let bundle = bundles::bundle([bundles::route(shared_report, RouteConf {
+    name: "shared_report".into(), path: "/reports/{id}".into(),
+    ..RouteConf::default()
+})]).with_prefix("/shared");
+```
+
+After authorizing the caller to share this report, issue a link:
+
+```rust
+let id = report.id.to_string();
+let link = site.routes().signed_uri(
+    "shared_report", &[("id", id.as_str())], Duration::from_secs(300),
+)?;
+```
+
+Use a private random site secret (including all rotation fallbacks) and set
+`SiteConf.public_origin` to the externally visible HTTPS origin. HTTP works
+only for loopback development. The request's Host and forwarding headers are
+not used. The TTL must be whole seconds from 1 through 604800. Only GET with
+implicit HEAD is supported. Supply each named path parameter exactly once as
+raw text; Vyuh encodes it. Templates support unreserved ASCII literals and
+whole-segment named captures, not catch-alls. Values cannot contain separators,
+percent escapes, query/fragment delimiters, controls, or be empty, `.` or `..`.
+
+Use the issued path and query verbatim, including the declared trailing slash.
+The sole query field is `vyuh_sig`; do not append analytics or query options.
+On a guarded route an invalid, missing or expired link returns 403 without
+running the handler. The check runs again on HEAD and every range resume, but
+does not interrupt an accepted transfer. Signed responses are private/no-store.
+Reserve the shared read path in your router and proxy. Issuance consults
+Vyuh's named GET/HEAD routes; it cannot discover proxy rewrites or routes
+inside a raw Axum router. An unrelated endpoint does not start requiring a
+signature just because a request carries `vyuh_sig`.
+
+Anyone holding the link can reuse or forward it until expiry. It identifies a
+resource, not a snapshot. The application still decides whether it is shareable
+at redemption. There is no single-use token or per-link revocation. Route names,
+public origin and keys must agree across serving nodes; synchronize their clocks.
+Removing a key invalidates all links signed with it, while retaining it as a
+fallback keeps existing links valid until expiry.
+
+Treat the complete URI as a credential. Vyuh's built-in HTTP span records the
+path, not the query. Configure proxies, access logs, application middleware,
+analytics and error renderers separately: omit query strings (in Nginx log
+`$uri`, not `$request` or `$request_uri`), avoid logging Referer headers, and
+do not rewrite or decode the signed path in transit.
 
 ## Examples
 

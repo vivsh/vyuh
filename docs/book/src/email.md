@@ -69,7 +69,7 @@ happens immediately before delivery, so a missing template or render failure is
 returned as `EmailError`.
 
 ```rust
-let attachment = vyuh::email::Attachment::saved_file(&report).await?;
+let attachment = vyuh::email::Attachment::saved_file(site.file_storage(), &report).await?;
 let email = Mail::new()
     .to(user.email())
     .subject("Your report")
@@ -79,6 +79,9 @@ let email = Mail::new()
 
 site.mail().send(email).await?;
 ```
+
+For a named store pass `site.file_storage().using(REPORTS)?` instead. The
+attachment reads only that mount, and materializes the bytes for the message.
 
 Use `Attachment::bytes` for generated content and `Attachment::file` for a
 runtime path. Attachments are nested correctly with the text/HTML body.

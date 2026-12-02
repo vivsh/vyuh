@@ -432,6 +432,7 @@ fn inspect_part(
         ArgPart::Path(_) | ArgPart::Query(_) | ArgPart::Header(_) | ArgPart::Cookie(_) => {
             unsupported(operation, "HTTP transport arguments are not supported")
         }
+        ArgPart::SignedUri => unsupported(operation, "signed URIs require a dedicated HTTP route"),
         ArgPart::RawRequest => unsupported(operation, "raw requests are not supported"),
         ArgPart::Body(_, _) | ArgPart::BodyWith { .. } => {
             unsupported(operation, "only one required JSON body is supported")

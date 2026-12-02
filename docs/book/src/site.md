@@ -265,6 +265,12 @@ type.
 
 ## Routing And Reverse URLs
 
+Set `SiteConf::public_origin("https://app.example.com")` to enable
+`site.routes().absolute_uri("/reports/42?download=1")?` in handlers, tasks
+and commands. Supply an HTTP(S) origin, including any external port. The helper
+preserves encoded paths and queries and rejects fragments and external targets.
+The listen address and incoming request headers are independent of this setting.
+
 Raw Axum router access is intentionally not part of the normal application
 lifecycle. Use `Site::serve` or `site.start()` for serving. Use
 `vyuh::testing::router(&site)` only for tests or interop that truly needs an Axum

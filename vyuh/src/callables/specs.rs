@@ -338,6 +338,9 @@ pub enum ArgPart {
     /// to an audience-bearing bundle.
     Authentication,
 
+    /// Required bearer proof for this exact read-only HTTP route.
+    SignedUri,
+
     /// Response metadata implied by an argument extractor or wrapper.
     Response(Vec<ReturnSpec>),
 

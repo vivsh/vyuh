@@ -11,6 +11,7 @@ use crate::{Operation, OperationId, OperationKind};
 #[derive(Clone)]
 struct RouteEntry {
     path: String,
+    signed: Option<OperationId>,
 }
 
 #[derive(Clone, Copy)]
@@ -21,6 +22,8 @@ struct RouteTarget {
 
 /// Immutable indexes used to reverse and resolve registered routes.
 pub(crate) struct RouteRegistry {
+    pub(crate) public_origin: Option<Uri>,
+    keys: Option<Box<[ring::hmac::Key]>>,
     names: BTreeMap<String, RouteEntry>,
     methods: HashMap<Method, Router<RouteTarget>>,
 }
@@ -31,6 +34,8 @@ impl RouteRegistry {
         operations: impl Iterator<Item = &'a Operation>,
     ) -> Result<Self, String> {
         let mut registry = Self {
+            public_origin: None,
+            keys: None,
             names: BTreeMap::new(),
             methods: HashMap::new(),
         };
@@ -41,10 +46,16 @@ impl RouteRegistry {
     }
 
     fn insert(&mut self, operation: &Operation) -> Result<(), String> {
+        let signed = super::signed_uri::guarded(operation)?;
+        if signed {
+            super::signed_uri::validate_template(&operation.path)
+                .map_err(|e| format!("signed route '{}': {e}", operation.name))?;
+        }
         self.names.insert(
             operation.name.clone(),
             RouteEntry {
                 path: operation.path.clone(),
+                signed: signed.then_some(operation.id),
             },
         );
         for (method_name, _) in operation.methods.iter() {
@@ -59,6 +70,18 @@ impl RouteRegistry {
                     trim: operation.trim,
                 },
             )?;
+        }
+        Ok(())
+    }
+
+    /// Freeze purpose-separated rotation keys only for sites that declare a signed route.
+    pub(crate) fn configure_signing(
+        &mut self,
+        conf: &crate::SiteConf,
+        ring: &crate::auth::SecretRing,
+    ) -> Result<(), crate::conf::ConfError> {
+        if self.names.values().any(|entry| entry.signed.is_some()) {
+            self.keys = super::signed_uri::keys(conf, ring, self.public_origin.as_ref())?;
         }
         Ok(())
     }
@@ -116,6 +139,57 @@ impl<'a> Routes<'a> {
     /// Reverses a named route and percent-encodes supplied path arguments.
     pub fn reverse_url(&self, name: &str, args: &[(&str, &str)]) -> Option<String> {
         self.registry.reverse_url(name, args)
+    }
+
+    /// Builds an external URI from a root-relative path and optional query.
+    ///
+    /// Returns an error for a missing public origin or an invalid path. Uses no request headers.
+    pub fn absolute_uri(&self, path: &str) -> Result<Uri, crate::AbsoluteUriError> {
+        super::origin::absolute(self.registry.public_origin.as_ref(), path)
+    }
+
+    /// Issues a reusable GET/HEAD bearer URI for a named route requiring `SignedUri`.
+    /// Authorize sharing first. TTL must be whole seconds from one second through seven days.
+    pub fn signed_uri(
+        &self,
+        name: &str,
+        args: &[(&str, &str)],
+        ttl: std::time::Duration,
+    ) -> Result<Uri, super::SignedUriError> {
+        use super::{SignedUriError as E, signed_uri};
+        let origin = self
+            .registry
+            .public_origin
+            .as_ref()
+            .ok_or(E::MissingOrigin)?;
+        let entry = self.registry.names.get(name).ok_or(E::UnknownRoute)?;
+        let id = entry.signed.ok_or(E::IneligibleRoute)?;
+        let key = self
+            .registry
+            .keys
+            .as_deref()
+            .and_then(|keys| keys.first())
+            .ok_or(E::InsecureOrigin)?;
+        let path = signed_uri::render(&entry.path, args)?;
+        if self.registry.resolve_url(&Method::GET, &path) != Some(id)
+            || self
+                .registry
+                .resolve_url(&Method::HEAD, &path)
+                .is_some_and(|other| other != id)
+        {
+            return Err(E::IneligibleRoute);
+        }
+        let query = signed_uri::issue(key, origin, name, &path, ttl)?;
+        self.absolute_uri(&format!("{path}?{query}"))
+            .map_err(|_| E::InvalidPath)
+    }
+
+    pub(crate) fn verify_signed(&self, name: &str, uri: &Uri) -> bool {
+        self.registry
+            .public_origin
+            .as_ref()
+            .zip(self.registry.keys.as_deref())
+            .is_some_and(|(origin, keys)| super::signed_uri::verify(keys, origin, name, uri))
     }
 
     /// Resolves the operation dispatched for one HTTP method and URL.

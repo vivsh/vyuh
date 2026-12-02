@@ -102,6 +102,8 @@ jobs:
         run: cargo test -p vyuh --no-default-features --features email,mcp --test email_delivery
       - name: Test mail capture and isolation
         run: cargo test -p vyuh --no-default-features --features email,test-support --test email
+      - name: Verify R2 opt-in without cloud credentials
+        run: cargo test -p vyuh --no-default-features --features storage-r2 --test file_stores r2_feature_gate
       - name: Test MCP protocol and routing
         run: cargo test -p vyuh --no-default-features --features email,mcp --lib mcp::tests
 

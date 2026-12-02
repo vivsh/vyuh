@@ -258,6 +258,9 @@ Vyuh infers the primary response from the return type:
 | `TemporaryRedirect` | `307` redirect with `Location` header |
 | `PermanentRedirect` | `308` redirect with `Location` header |
 | `FileResponse` or `StreamResponse` | binary response body |
+
+Use `Files::serve` for stored objects and `FileResponse::attachment` to set
+the browser's download filename. See [Authorized downloads](uploads.md#authorized-downloads).
 | `StatusCode` | empty response; use overrides for exact status docs |
 | `NoContent` or `()` | empty success response |
 | `Response` | unknown unless patched |

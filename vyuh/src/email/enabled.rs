@@ -7,7 +7,7 @@ use super::{MailConf, MailTls, header_name_issue};
 #[path = "delivery.rs"]
 mod delivery;
 use crate::{
-    SavedFile, Site,
+    FileStorage, Site, StorageName,
     templates::{TemplateEngine, TemplateError},
 };
 pub use delivery::{Delivery, DeliveryError, DeliveryOutcome, MailDelivery, SmtpDelivery};
@@ -18,6 +18,8 @@ pub(crate) use delivery::{MailReporter, SharedMailDelivery, select_delivery};
 /// Errors raised while building, rendering, or delivering an email.
 #[derive(Debug, thiserror::Error)]
 pub enum EmailError {
+    #[error("attachment storage error: {0}")]
+    Storage(#[from] crate::FileStorageError),
     #[error("email delivery is disabled")]
     Disabled,
     #[error("invalid {field}: {reason}")]
@@ -104,9 +106,14 @@ impl Attachment {
     }
 
     /// Reads an attachment from Vyuh's runtime file-storage boundary.
-    pub async fn saved_file(file: &SavedFile) -> Result<Self, EmailError> {
-        let bytes = tokio::fs::read(&file.path).await?;
-        let name = file.name.as_str();
+    pub async fn saved_file(storage: &FileStorage, key: &StorageName) -> Result<Self, EmailError> {
+        use tokio::io::AsyncReadExt;
+        let mut bytes = Vec::new();
+        storage.open(key).await?.read_to_end(&mut bytes).await?;
+        let name = key.as_str().rsplit('/').next().ok_or(EmailError::Invalid {
+            field: "attachment.name",
+            reason: "empty name".into(),
+        })?;
         Ok(Self::bytes(name, bytes).content_type(guess_type(name)))
     }
 

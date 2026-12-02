@@ -42,9 +42,8 @@
 //! The tests use Vyuh's `testing::TestSite`, which provisions Mool's
 //! migration-aware test database and exercises routes without binding an HTTP port.
 
-use axum::{body::Body, extract::Request};
+use axum::extract::Request;
 use schemars::JsonSchema;
-use tokio_util::io::ReaderStream;
 use vyuh::{
     ErrorKind,
     auth::{
@@ -715,16 +714,12 @@ async fn delete_user(site: Site, user: AdminUser, Path(id): Path<i64>) -> Result
 }
 
 #[bundles::route(path = "/uploads/{name}")]
-async fn uploaded_file(site: Site, Path(name): Path<String>) -> Result<FileResponse, Error> {
+async fn uploaded_file(
+    files: vyuh::routes::Files,
+    Path(name): Path<String>,
+) -> Result<FileResponse, Error> {
     let name = StorageName::new(name).map_err(|err| Error::bad_request(err.to_string()))?;
-    let file = site
-        .file_storage()
-        .open(&name)
-        .await
-        .map_err(|err| Error::not_found(format!("uploaded file not found: {err}")))?;
-    let content_type = mime_guess::from_path(name.as_str()).first_or_octet_stream();
-    let body = Body::from_stream(ReaderStream::new(file));
-    Ok(FileResponse::new(body, content_type.to_string()))
+    Ok(files.serve(&name).await?)
 }
 
 async fn create_admin(site: Site, Data(args): Data<CreateAdminArgs>) -> Result<(), Error> {
@@ -953,7 +948,7 @@ async fn save_post_image(
         return Ok(None);
     };
     let saved = site.file_storage().save(image).await?;
-    Ok(saved.url)
+    Ok(site.file_storage().url(&saved))
 }
 
 fn detail_out(

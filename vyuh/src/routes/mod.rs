@@ -1,8 +1,15 @@
 mod client_ip;
+mod files;
+pub use files::{Files, StoreFiles};
 mod methods;
+mod origin;
+pub use origin::AbsoluteUriError;
+pub(crate) use origin::parse_public_origin;
 pub mod middleware;
 pub mod multipart;
 mod registry;
+pub(crate) mod signed_uri;
+pub use signed_uri::{SignedUri, SignedUriError};
 mod subscriber;
 mod types;
 

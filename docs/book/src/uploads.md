@@ -39,6 +39,7 @@ let conf = SiteConf::default().uploads(UploadConf {
     max_files: 20,
     max_fields: 100,
     memory_threshold_bytes: 256 * 1024,
+    ..UploadConf::default()
 });
 ```
 
@@ -101,7 +102,7 @@ async fn upload_avatar(site: Site, form: MultipartMap) -> Result<Data<UploadOut>
     )?;
 
     let saved = site.file_storage().save(form.file("avatar")?).await?;
-    Ok(Data::new(UploadOut { url: saved.url }))
+    Ok(Data::new(UploadOut { url: site.file_storage().url(&saved) }))
 }
 ```
 
@@ -141,11 +142,163 @@ let saved = site.file_storage().save(&input.avatar).await?;
 ```
 
 `LocalStorage` writes under `UploadConf::dir`. Generated names are
-collision-resistant. `save_as(...)` accepts only validated `StorageName` values:
+collision-resistant. `save_as(...)` validates an explicit key before writing:
 absolute paths, `..`, backslashes, NUL bytes, and empty names are rejected.
 
 `UploadedFile::file_name()` is client metadata only. Do not use it directly as a
 storage name.
+
+Persist the returned `StorageName` in your application. `open(&name)` provides
+a streaming reader. `write(&name, reader)` accepts generated content or a byte
+slice. Named writes replace the previous complete object on success. Deleting
+a missing file succeeds. A configured public base lets `url(&name)` generate
+links; it does not publish files or grant access. Local directories must be
+owned by the deployment. Legacy repeated separators and dot components are
+normalized. Rename any legacy key with a `.vyuh-stage-` component before upgrading.
+
+### Named stores and listing
+
+The top-level upload settings configure the store named `default`. To keep
+private reports on a separate local mount, add a named store to the same settings:
+
+```rust
+use vyuh::{StoreName, StoreBackendConf, UploadConf};
+const REPORTS: StoreName<'static> = StoreName::new("reports");
+
+let uploads = UploadConf::default().store(REPORTS, StoreBackendConf::Local {
+    dir: "private-reports".into(), base_url: None, nginx: None,
+});
+// Pass uploads to SiteConf::uploads at startup.
+```
+
+The existing `site.file_storage().save(&upload).await?` still uses the default.
+`uploads.default_store(REPORTS)` selects a different unqualified default; it
+does not migrate any objects. For variable placement, persist the selected
+store's `name().as_str()` alongside the `StorageName` returned by `save`.
+Resolve it later with `using(StoreName::new(&record.store))?`.
+
+```rust
+let reports = site.file_storage().using(REPORTS)?;
+reports.write("2026/may.pdf", reader).await?;
+let page = reports.list().prefix("2026/").limit(100).await?;
+if let Some(cursor) = page.next_cursor.as_deref() {
+    let next = reports.list().prefix("2026/").limit(100).after(cursor).await?;
+}
+// After checking the caller's right to this report:
+let download = files.using(REPORTS)?.serve("2026/may.pdf").await?;
+// Removal is idempotent, including on named mounts:
+reports.delete("2026/may.pdf").await?;
+```
+
+Exact-key operations accept string slices or validated keys. Selection never
+falls back on an unknown store, missing object, or unsupported operation.
+Keep local roots, remote namespaces, and private Nginx locations disjoint;
+mount aliases or two hostnames addressing the same bucket are a deployment concern.
+
+**Disk listing:** `list().await?` starts at the root and defaults to 100 names
+(1–1000 allowed). Prefixes are literal and case-sensitive: `2026/` matches
+children, while `2026` also matches `2026-summary.pdf`. Empty results are
+successful. Each page rescans the matching subtree on the blocking pool and
+holds at most one more candidate than the limit, plus the directory stack.
+Staging files and symlinks are excluded. A stable tree lists in lexical
+order; concurrent changes are not a snapshot. Reuse a cursor only with the
+same store, prefix and limit. Restart after a store relocation or secret rotation.
+
+### Authorized downloads
+
+```rust
+#[bundles::route(path = "/reports/{id}")]
+async fn download(files: Files, user: AuthUser, reports: Reports, Path(id): Path<i64>)
+    -> Result<FileResponse, Error> {
+    let report = reports.require_read_access(&user, id).await?;
+    Ok(files.serve(&report.storage_name).await?
+        .content_type("application/pdf")?.attachment("report.pdf")?)
+}
+```
+
+For direct registration, use the same function without the attribute:
+
+```rust
+let bundle = bundles::bundle([bundles::route(download, RouteConf {
+    name: "download".into(), path: "/reports/{id}".into(),
+    methods: Methods::GET, trim: true,
+})]);
+```
+
+`Reports` is the application's service. GET streams bytes,
+HEAD returns metadata, and a single byte range can return 206 or 416.
+Multiple ranges use a full response. Private downloads default to
+`application/octet-stream`, `Cache-Control: private, no-store` and
+`X-Content-Type-Options: nosniff`. Use `content_type` only for a concrete media
+type known to the application, not an unverified upload header. It composes
+with `attachment` in either order. Neither reads any bytes. Named storage uses
+the same API: `files.using(REPORTS)?.serve(&report.storage_name).await?`.
+Authenticated downloads need no signed link. To deliberately share a download,
+use a [signed read route](routes.md#sharing-a-read-route) and check current
+application policy before opening the file.
+
+For Nginx, set `uploads.nginx.internal_prefix` to `/_private/` and
+`uploads.nginx.trusted_peers` to the immediate proxy addresses. Example:
+
+```nginx
+location / {
+    proxy_set_header X-Vyuh-Accel 1;
+    proxy_pass http://vyuh;
+}
+location /_private/ {
+    internal;
+    alias /srv/uploads/;
+    disable_symlinks on;
+    max_ranges 1;
+    if_modified_since before;
+    types { }
+    default_type application/octet-stream;
+    add_header Cache-Control "private, no-store" always;
+    add_header X-Content-Type-Options nosniff always;
+}
+```
+
+The proxy must overwrite that marker and exclusively control the trusted
+connection path. Direct connections stream through Vyuh. Keep the upload root
+outside public static directories. Vyuh sets presentation headers on its handoff
+response. Nginx's internal location determines the final response; configure
+and verify its media type, disposition, caching and nosniff behavior there.
+
+### S3 and Cloudflare R2
+
+Enable Cargo feature `storage-r2` for Cloudflare R2 or `storage-s3` for AWS S3.
+Both enable the same S3-compatible client; neither is included in a local-only
+build by default. The configured endpoint selects the service. For example, an
+R2 mount alongside the existing default uses these deployment settings:
+
+```toml
+[[uploads.stores]]
+name = "reports"
+backend = "s3"
+bucket = "private-reports"
+region = "auto"
+endpoint = "https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
+credential_env_prefix = "REPORTS_"
+```
+
+For a default cloud store, set `uploads.s3.bucket`,
+`uploads.s3.region` and optionally `endpoint` and `prefix`. R2 uses region
+`auto` and the account's HTTPS S3 API endpoint. Supply deployment credentials
+through the AWS credential environment or workload identity. For private
+objects set `uploads.base_url` to null and link to the authorized route.
+The same handler streams through Vyuh. Upstream ranged GETs use a HEAD to
+pin the bytes to the observed object version or ETag. Configure the bucket's
+incomplete multipart upload lifecycle rule for worker loss or cancelled
+uploads. If a write loses its final acknowledgement, check the object before
+retrying with a fresh reader.
+
+For a named S3 store, use `StoreBackendConf::S3 { location, base_url }`.
+Setting `S3Conf.credential_env_prefix` to `Some("REPORTS_".into())` requires
+`REPORTS_AWS_ACCESS_KEY_ID` and `REPORTS_AWS_SECRET_ACCESS_KEY`, optionally
+`REPORTS_AWS_SESSION_TOKEN`; missing credentials never select ambient credentials.
+S3/R2 **listing is disabled**: `list()` returns `FileStorageError::Unsupported`
+without making a provider request. This does not affect reads, writes, deletes
+or authorized file delivery.
 
 ## Failure Modes
 
@@ -192,7 +345,7 @@ configuration.
 ## Current Limitations
 
 - Multipart handling is route-only.
-- `LocalStorage` is the only built-in storage backend in this pass.
+- There is no cross-store listing, migration or replication.
 - Sniffing can reject after a bounded prefix is read, not before any bytes are
   received.
 - Uploads are runtime files; static assets remain a separate subsystem.

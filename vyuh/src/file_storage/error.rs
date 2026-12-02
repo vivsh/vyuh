@@ -4,6 +4,31 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum FileStorageError {
+    /// The selected store is not registered.
+    #[error("unknown file store '{name}'")]
+    UnknownStore { name: String },
+    /// Invalid prefix or page size.
+    #[error("invalid storage listing: {reason}")]
+    InvalidList { reason: &'static str },
+    /// Malformed cursor or one issued for a different query.
+    #[error("invalid storage cursor; restart the listing")]
+    InvalidCursor,
+    /// Backend cannot perform the operation with the requested semantics.
+    #[error("store '{store}' does not support {operation}: {reason}")]
+    Unsupported {
+        store: String,
+        operation: &'static str,
+        reason: &'static str,
+    },
+    #[error("file storage does not permit this operation")]
+    StorageAccess,
+    #[error("object store unavailable or object changed during delivery")]
+    Upstream,
+    #[error("invalid download filename or response header")]
+    InvalidDisposition,
+    /// A response media type was invalid, unsafe as a header, or a wildcard.
+    #[error("expected a concrete media type for the download")]
+    InvalidContentType,
     #[error("invalid storage name '{name}': {reason}")]
     InvalidName { name: String, reason: String },
 
@@ -19,6 +44,12 @@ pub enum FileStorageError {
 
 impl From<FileStorageError> for crate::Error {
     fn from(value: FileStorageError) -> Self {
-        crate::Error::other(value)
+        match value {
+            FileStorageError::Upstream => crate::Error::unavailable("File storage unavailable"),
+            FileStorageError::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound => {
+                crate::Error::not_found("File not found")
+            }
+            _ => crate::Error::other(value),
+        }
     }
 }

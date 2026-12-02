@@ -1,5 +1,6 @@
 mod conf;
 mod diagnostics;
+pub use routes::{AbsoluteUriError, SignedUri, SignedUriError};
 mod site;
 pub use diagnostics::BuildDiagnostic;
 
@@ -58,7 +59,9 @@ pub use errors::{
     ErrorReport, ErrorRequestContext, ErrorSourceKind, ErrorView, HttpErrorRenderMode,
 };
 pub use file_storage::{
-    FileStorageError, LocalStorage, SavedFile, StorageBackend, StorageName, UploadConf,
+    DEFAULT_STORE, FileStorage, FileStorageError, FileStores, LocalStorage, NamedStoreConf,
+    NginxConf, S3Conf, StorageBackend, StorageList, StorageName, StoragePage, StoreBackendConf,
+    StoreName, UploadConf,
 };
 pub use serde;
 pub use site::{PartialSite, Site, SiteBuilder, SiteConfig, SiteError};

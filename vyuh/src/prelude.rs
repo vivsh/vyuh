@@ -34,9 +34,9 @@ pub use crate::observability::ObservabilityConf;
 // ── Routes ──────────────────────────────────────────────────────────────────
 
 pub use crate::routes::{
-    Accepted, AppendHeaders, ClientIp, Created, FileResponse, Form, Html, HttpMethod, IntoResponse,
-    Json, NoContent, POLL, Path, PermanentRedirect, Query, Redirect, SSE, State, StatusCode,
-    StreamResponse, Subscriber, TemporaryRedirect, WS, redirect,
+    Accepted, AppendHeaders, ClientIp, Created, FileResponse, Files, Form, Html, HttpMethod,
+    IntoResponse, Json, NoContent, POLL, Path, PermanentRedirect, Query, Redirect, SSE, SignedUri,
+    State, StatusCode, StreamResponse, Subscriber, TemporaryRedirect, WS, redirect,
 };
 
 // ── Tasks ───────────────────────────────────────────────────────────────────

@@ -885,7 +885,8 @@ fn build_layer_param(
         ArgPart::Body(_, _)
         | ArgPart::BodyWith { .. }
         | ArgPart::Response(_)
-        | ArgPart::Authentication => return Ok(None),
+        | ArgPart::Authentication
+        | ArgPart::SignedUri => return Ok(None),
         ArgPart::Composite(_) | ArgPart::Optional(_) | ArgPart::Fallible(_) => return Ok(None),
         ArgPart::Security {
             scheme,
@@ -957,7 +958,13 @@ fn build_param(
     auth: Option<&AuthConf>,
     audience: Option<&str>,
 ) -> Result<Option<Parameter>, SchemaConversionError> {
+    let signed = matches!(flat.part, ArgPart::SignedUri);
+    let signed_schema;
     let (schema, location, required) = match flat.part {
+        ArgPart::SignedUri => {
+            signed_schema = TypeSchema::wrap::<String>();
+            (&signed_schema, "query", true)
+        }
         ArgPart::Cookie(st) => (st, "cookie", false),
         ArgPart::Header(st) => (st, "header", false),
         ArgPart::Path(st) => (st, "path", true),
@@ -995,8 +1002,16 @@ fn build_param(
     let openapi_schema = type_schema_to_openapi(schema, registry)?;
 
     let parameter_data = ParameterData {
-        name: arg.name.clone(),
-        description: arg.description.clone(),
+        name: if signed {
+            "vyuh_sig".into()
+        } else {
+            arg.name.clone()
+        },
+        description: if signed {
+            Some("Bearer proof supplied by Routes::signed_uri.".into())
+        } else {
+            arg.description.clone()
+        },
         required,
         deprecated: None,
         format: ParameterSchemaOrContent::Schema(openapi_schema),
