@@ -1,5 +1,16 @@
 # Coordinated task upgrades
 
+## Configurable task payloads
+
+Before upgrading MySQL/MariaDB, stop workers and writers and apply
+`mysql/0021_payload_capacity.yaml` after `0020_task_share_role`. It widens
+`input`, `state`, `resume_input` and `last_result` without rewriting application
+values. Column changes can rebuild the table and are not atomic; inspect its
+schema before resuming an interrupted migration. Configure `max_allowed_packet`
+for the largest batched statement, not just one task. SQLite/PostgreSQL need no
+DDL. Keep the payload setting consistent across workers and producers. Lowering
+it does not shrink previously stored rows.
+
 ## Shared keyed Work
 
 Apply `0020_task_share_role` after `0019_task_topic_waits` with task workers

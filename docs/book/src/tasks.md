@@ -613,7 +613,7 @@ parent early. An empty group resumes on a later poll with `Ok([])`.
 
 Set `TaskConf::max_all_children(n)` to limit fan-out (default 256; valid 1–10,000).
 This is separate from concurrency, lane claim sizes, and `commit_batch_size`. The full combined
-resume JSON envelope must fit **32,768 bytes**, even when individual child results
+resume JSON envelope must fit `max_payload_bytes` (1 MiB by default), even when individual child results
 fit. Overflow or missing/malformed member results become an outer failure for
 the parent; children keep their own results. Prefer application-owned artifact
 references for large outputs. Decoding into the requested child output type still happens through
@@ -710,7 +710,7 @@ resume into `FlowAllOut` or a vector, not the unit type `()`.
 `FlowAllOut` owns raw successful JSON and decodes only requested values. It
 preserves numeric precision, but requires owned buffers and reparses a value on
 each `decode` call. Prefer direct typed tuples or vectors when the result shape
-is known. These views change neither persisted results nor the aggregate 32 KiB
+is known. These views change neither persisted results nor the aggregate configured payload
 limit, and they perform no database calls. Neither collection provides result
 names, per-child callbacks, or automatic output-type inference.
 
@@ -834,7 +834,7 @@ instruction is handled before yielding. The limit cannot preempt one blocking
 instruction. Graph parallelism is not automatically translated to task `all`.
 
 Snapshots obey the existing checkpoint limit; final results and resume envelopes
-still have the fixed 32,768-byte limit. Snapshots and Agent payloads can contain
+use the same configured payload limit. Snapshots and Agent payloads can contain
 credentials or sensitive data: apply the same storage/access controls as inputs.
 
 The runtime does not compute or verify a deployment fingerprint; unused Flow revision and compatibility APIs have been removed.
@@ -871,9 +871,9 @@ carry its last failure. `list(TaskFilter::new().idempotency_key(key))` provides
 bounded lookup by idempotency key; submission receipts are identities, not
 futures awaiting handler output.
 
-Both retained results and `resume_input` have a fixed **32 KiB (32,768 bytes)**
-limit, including the entire JSON envelope and escaping. The input/checkpoint
-payload setting does not change this limit. Serialization failures and oversized
+`TaskConf::max_payload_bytes` bounds each serialized input, checkpoint, result and
+resume input. The default is **1 MiB (1,048,576 bytes)**; for results and resumes,
+the entire JSON envelope, including escaping, must fit. Serialization failures and oversized
 successful outputs terminally fail the affected task; they are never truncated.
 External resume rejects oversized envelopes with `TaskRuntimeError::ResultTooLarge`
 and leaves the task unchanged. Error diagnostics may be shortened to fit.
@@ -1005,12 +1005,12 @@ let publication = site.tasks().publish("order:123:approval:7", approval).await?;
 ```
 
 Topics match exactly and must be nonblank, NUL-free, and at most 256 UTF-8
-bytes. The payload uses the same successful resume envelope and 32 KiB limit
+bytes. The payload uses the same successful resume envelope and configured byte limit
 as direct resume. Direct `resume` and `resume_failed` cannot consume a topic
 wait. Child completion and sleep/wake are separate.
 
 Publications are not retained for future waiters. A wait must commit before
-it can receive one. Vyuh never repeats a publication automatically; a caller
+it can receive one. Larger payloads reach fewer waiters per call to bound the bytes copied. Vyuh never repeats a publication automatically; a caller
 may publish again when `more` is true, but that call may reach new waiters.
 Use a different topic for each event occurrence when late duplicate
 publications must not release a later wait. A missing acknowledgement does
@@ -1235,8 +1235,9 @@ FlowState::all(
 
 The first shared request for a free key executes normally. A matching request
 gets a separate durable task ID and the same persisted result, without another
-handler invocation. It waits while the publisher is live, or is written
-terminal immediately if the publisher has finished and still holds its key.
+handler invocation. It waits while the publisher is live. If the publisher has finished and still
+holds its key, late subscribers receive its retained result immediately up to
+the transaction’s copy budget; an internal drainer delivers the rest.
 Sharing matches only the handler and idempotency key. If inputs differ, the first
 publisher's input, lane and schedule win. Encode tenant or execution-affecting
 options in the key if they must not share. An ordinary key holder still rejects
@@ -1815,7 +1816,7 @@ and a complete `all` handler pair above.
 - First-completion `select` is a manual Flow operation; it cannot adopt shared Work.
 - Child input types are registered, but their output types are not associated at
   compile time; a mismatched continuation result type fails decoding at runtime.
-- Result and resume envelopes are bounded to 32 KiB, including all joined results.
+- Result and resume envelopes are bounded by `max_payload_bytes`, including all joined results.
 - External resume cannot safely interrupt a parent waiting for its children.
 - `MemoryTaskStore` is not durable and is not for production task queues.
 - SQLite is intended for embedded, local, and single-process task execution.

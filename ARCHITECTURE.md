@@ -532,7 +532,7 @@ The `vyuh` crate is organized around these subsystems:
   `max_all_children` is validated at input and outcome acceptance, not a concurrency limit.
   No separate workflow scheduler or output archive is introduced. Each task retains
   its latest JSON result in `last_result`; checkpoint commits clear it. Results
-  and resume inputs share a fixed 32,768-byte envelope limit. Terminal child
+  and resume inputs share the configured `max_payload_bytes` envelope limit (default 1 MiB). Terminal child
   delivery reuses the persisted result bytes. Result envelopes require a
   coordinated schema/data upgrade; mixed old/new
   workers or writers are unsupported.

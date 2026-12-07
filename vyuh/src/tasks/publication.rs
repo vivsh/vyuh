@@ -4,6 +4,14 @@ use super::{TaskOutcome, TaskRuntimeError};
 use serde::Serialize;
 
 pub(super) const LIMIT: usize = 128;
+/// Previous maximum logical copy volume: 128 waiters × 32 KiB.
+const COPY_BUDGET: usize = 4 * 1024 * 1024;
+
+/// Always allow one valid envelope to progress.
+pub(super) fn page_size(bytes: usize) -> usize {
+    (COPY_BUDGET / bytes.max(1)).clamp(1, LIMIT)
+}
+
 const MAX_TOPIC_BYTES: usize = 256;
 
 /// Acknowledgement of one bounded publication.

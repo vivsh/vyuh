@@ -141,11 +141,22 @@ impl<T: IntoWorkBatchOutcomePart> IntoWorkBatchOutcomePart for Result<T, crate::
 pub(in crate::tasks) fn resolve_batch(
     data: callables::DataBox,
     expected: usize,
+    limit: usize,
 ) -> Result<Vec<TaskOutcome>, TaskRuntimeError> {
     if data.downcast_ref::<()>().is_some() {
         return Ok(vec![TaskOutcome::Complete; expected]);
     }
     if let Some(outcome) = data.downcast_ref::<TaskOutcome>() {
+        if let TaskOutcome::CompleteWith { output } = outcome
+            && crate::tasks::result::check_output_size(output, limit).is_err()
+        {
+            return Ok(vec![
+                TaskOutcome::fail(
+                    "Task result exceeds configured payload limit"
+                );
+                expected
+            ]);
+        }
         return Ok(vec![outcome.clone(); expected]);
     }
     let shared = data.downcast_arc::<Vec<TaskOutcome>>().ok_or_else(|| {

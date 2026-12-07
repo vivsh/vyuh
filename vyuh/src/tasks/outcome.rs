@@ -94,10 +94,10 @@ pub(crate) fn normalize_outcome(
             TaskOutcome::fail("Task continuation state exceeded the configured limit")
         }
         TaskOutcome::CompleteWith { ref output }
-            if crate::tasks::result::validate_output(output).is_err() =>
+            if crate::tasks::result::validate_output(output, payload_limit).is_err() =>
         {
             TaskOutcome::fail(
-                "Task output was invalid JSON or exceeded the 32768-byte result limit",
+                "Task output was invalid JSON or exceeded the configured payload limit",
             )
         }
         TaskOutcome::Suspend { state } | TaskOutcome::Wait { state, .. }
@@ -141,7 +141,7 @@ pub(in crate::tasks) fn completion<T: Serialize + 'static>(output: T) -> TaskOut
             tracing::error!(error = %error, "task output conversion failed");
             match error {
                 TaskRuntimeError::ResultTooLarge { .. } => {
-                    TaskOutcome::fail("Task result exceeds 32768-byte limit")
+                    TaskOutcome::fail("Task result exceeds configured payload limit")
                 }
                 _ => TaskOutcome::fail("Task result serialization failed"),
             }
@@ -155,7 +155,8 @@ fn complete_output<T: Serialize + 'static>(output: T) -> Result<TaskOutcome, Tas
         return Ok(TaskOutcome::Complete);
     }
     let output = serde_json::to_string(&output)?;
-    crate::tasks::result::validate_output(&output)?;
+    // Reject impossible values before erasure; normalization enforces the site's limit.
+    crate::tasks::result::check_output_size(&output, crate::tasks::config::MAX_PAYLOAD_BYTES)?;
     Ok(if output == "null" {
         TaskOutcome::Complete
     } else {

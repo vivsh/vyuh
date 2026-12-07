@@ -109,20 +109,44 @@ async fn due_key_requires_sweep() -> Result<(), String> {
         .ok_or("missing retained expiry")?;
     let mut staged = Vec::new();
     assert_eq!(
-        stage_write(&state, &mut staged, make(), expiry, &mut Vec::new())
-            .map_err(|e| e.to_string())?,
+        stage_write(
+            &state,
+            &mut staged,
+            make(),
+            expiry,
+            &mut Vec::new(),
+            &mut 0,
+            &mut Default::default()
+        )
+        .map_err(|e| e.to_string())?,
         TaskReceipt::KeyHeld
     );
     sweep_keys(&mut state, expiry - chrono::Duration::milliseconds(1));
     assert_eq!(
-        stage_write(&state, &mut staged, make(), expiry, &mut Vec::new())
-            .map_err(|e| e.to_string())?,
+        stage_write(
+            &state,
+            &mut staged,
+            make(),
+            expiry,
+            &mut Vec::new(),
+            &mut 0,
+            &mut Default::default()
+        )
+        .map_err(|e| e.to_string())?,
         TaskReceipt::KeyHeld
     );
     sweep_keys(&mut state, expiry);
     assert!(matches!(
-        stage_write(&state, &mut staged, make(), expiry, &mut Vec::new())
-            .map_err(|e| e.to_string())?,
+        stage_write(
+            &state,
+            &mut staged,
+            make(),
+            expiry,
+            &mut Vec::new(),
+            &mut 0,
+            &mut Default::default()
+        )
+        .map_err(|e| e.to_string())?,
         TaskReceipt::Queued(_)
     ));
     assert_eq!(
@@ -232,6 +256,7 @@ pub(crate) fn flow_record() -> TaskRecord {
 
 pub(crate) fn conf() -> TaskStoreConf {
     TaskStoreConf {
+        max_payload_bytes: crate::tasks::config::DEFAULT_PAYLOAD_BYTES,
         max_all_children: 256,
         handlers: vec![
             ("workflow".into(), TaskKind::Work),

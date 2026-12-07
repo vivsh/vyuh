@@ -21,7 +21,8 @@ const MAX_CONCURRENCY: usize = 4_096;
 pub(crate) const MAX_BATCH_SIZE: usize = 10_000;
 const MAX_INTERVAL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_LEASE: Duration = Duration::from_secs(24 * 60 * 60);
-const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const DEFAULT_PAYLOAD_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
 const MAX_IDEMPOTENCY_RETENTION: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
 pub(crate) const MAX_TASK_DELAY: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
@@ -406,7 +407,7 @@ impl Default for TaskConf {
             ingress_capacity: DEFAULT_INGRESS_CAPACITY,
             max_all_children: 256,
             lease_duration: Duration::from_secs(300),
-            max_payload_bytes: 1024 * 1024,
+            max_payload_bytes: DEFAULT_PAYLOAD_BYTES,
             max_error_bytes: 8 * 1024,
             lanes: Vec::new(),
             missing_lane: TaskLanePolicy::default(),
@@ -501,7 +502,7 @@ impl TaskConf {
         self
     }
 
-    /// Sets the maximum serialized input or continuation payload size.
+    /// Bounds each serialized input, checkpoint, result or resume envelope (default: 1 MiB).
     pub const fn max_payload_bytes(mut self, bytes: usize) -> Self {
         self.max_payload_bytes = bytes;
         self
@@ -712,6 +713,11 @@ fn validate_scalars(conf: &TaskConf) -> Result<(), TaskRuntimeError> {
     if conf.lease_duration.is_zero() || conf.max_payload_bytes == 0 || conf.max_error_bytes == 0 {
         return Err(TaskRuntimeError::InvalidConfig(
             "lane lease and payload limits must be non-zero".into(),
+        ));
+    }
+    if conf.max_payload_bytes < super::result::MIN_ENVELOPE_BYTES {
+        return Err(TaskRuntimeError::InvalidConfig(
+            "task payload limit cannot hold a failure envelope".into(),
         ));
     }
     let minimum_lease = conf.poll_interval.saturating_mul(3);

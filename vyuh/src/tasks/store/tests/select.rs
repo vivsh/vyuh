@@ -65,10 +65,13 @@ fn malformed_terminal_is_not_reoffered() -> Result<(), TaskRuntimeError> {
         offered: false,
     }];
     assert_eq!(
-        offer(id(1), &mut group, |_| Some((TaskStatus::Pending, None)))?,
+        offer(id(1), &mut group, 32768, |_| Some((
+            TaskStatus::Pending,
+            None
+        )))?,
         None
     );
-    let value = offer(id(1), &mut group, |_| {
+    let value = offer(id(1), &mut group, 32768, |_| {
         Some((TaskStatus::Failed, Some("bad")))
     })?
     .unwrap_or_default();
@@ -92,30 +95,27 @@ fn offer_survives_restore() -> Result<(), TaskRuntimeError> {
     ];
     let terminal = |_| Some((TaskStatus::Succeeded, Some(r#"{"Ok":true}"#)));
     assert_eq!(
-        offer(id(1), &mut group, terminal)?.as_deref(),
+        offer(id(1), &mut group, 32768, terminal)?.as_deref(),
         Some(r#"{"Ok":[0,{"Ok":true}]}"#)
     );
     let mut restored: Vec<Member> = serde_json::from_slice(&serde_json::to_vec(&group)?)?;
     assert_eq!(
-        offer(id(1), &mut restored, terminal)?.as_deref(),
+        offer(id(1), &mut restored, 32768, terminal)?.as_deref(),
         Some(r#"{"Ok":[1,{"Ok":true}]}"#)
     );
-    assert!(offer(id(1), &mut restored, terminal)?.is_none());
+    assert!(offer(id(1), &mut restored, 32768, terminal)?.is_none());
     Ok(())
 }
 
 /// The indexed envelope, not just the child's output, must fit the fixed resume limit.
 #[test]
 fn oversize_is_offered_once() -> Result<(), TaskRuntimeError> {
-    let payload = format!(
-        r#"{{"Ok":"{}"}}"#,
-        "x".repeat(crate::tasks::result::RESULT_LIMIT - 9)
-    );
+    let payload = format!(r#"{{"Ok":"{}"}}"#, "x".repeat(32768 - 9));
     let mut group = [Member {
         id: id(2),
         offered: false,
     }];
-    let delivered = offer(id(1), &mut group, |_| {
+    let delivered = offer(id(1), &mut group, 32768, |_| {
         Some((TaskStatus::Succeeded, Some(payload.as_str())))
     })?;
     let outer: Result<serde_json::Value, crate::tasks::TaskFailure> =

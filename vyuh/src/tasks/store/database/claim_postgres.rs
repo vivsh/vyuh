@@ -126,8 +126,14 @@ impl DbTaskStore {
             super::submit::delete_expired_owners(tx, now, super::queries::MAINTENANCE_BATCH_SIZE)
                 .await?;
         }
-        super::workflow::materialize(tx, waits, &mut poll, super::queries::WRITE_CHUNK_SIZE)
-            .await?;
+        super::workflow::materialize(
+            tx,
+            waits,
+            &mut poll,
+            super::queries::WRITE_CHUNK_SIZE,
+            self.runtime_conf.max_payload_bytes,
+        )
+        .await?;
         Ok((now, poll))
     }
 }

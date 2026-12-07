@@ -35,8 +35,11 @@ pub(super) struct TaskRow {
     pub(super) share_role: i16,
     #[column(type = "varchar(191)")]
     pub(super) name: String,
+    #[cfg_attr(feature = "mysql", column(type = "longtext"))]
     pub(super) input: String,
+    #[cfg_attr(feature = "mysql", column(type = "longtext"))]
     pub(super) state: Option<String>,
+    #[cfg_attr(feature = "mysql", column(type = "longtext"))]
     pub(super) resume_input: Option<String>,
     #[cfg(any(feature = "postgres", feature = "sqlite"))]
     #[column(selectable = false, insertable = false, updatable = false)]
@@ -60,6 +63,7 @@ pub(super) struct TaskRow {
     pub(super) step_attempts: i32,
     #[column(type = "varchar(64)", default = "'default'")]
     pub(super) lane_name: String,
+    #[cfg_attr(feature = "mysql", column(type = "longtext"))]
     pub(super) last_result: Option<String>,
     #[column(type = "varchar(512)")]
     pub(super) idempotency_key: Option<String>,

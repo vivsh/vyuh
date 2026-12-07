@@ -548,7 +548,7 @@ impl<S: TaskStore + Send + Sync + 'static> TaskClient<S> {
     ) -> Result<super::PublishResult, TaskRuntimeError> {
         super::publication::validate(topic)?;
         let input = serde_json::to_string(&Ok::<_, super::TaskFailure>(payload))?;
-        super::result::validate_size(&input)?;
+        super::result::validate_size(&input, self.registry.config.payload_limit())?;
         let result = self.store.publish(topic, &input).await?;
         if result.resumed > 0 {
             self.notify(RunnerEvent::Wake);
@@ -574,7 +574,7 @@ impl<S: TaskStore + Send + Sync + 'static> TaskClient<S> {
         input: Result<T, super::TaskFailure>,
     ) -> Result<bool, TaskRuntimeError> {
         let serialized = serde_json::to_string(&input)?;
-        super::result::validate_size(&serialized)?;
+        super::result::validate_size(&serialized, self.registry.config.payload_limit())?;
         let changed = self.store.resume(id, serialized).await?;
         if changed {
             self.notify(RunnerEvent::Wake);

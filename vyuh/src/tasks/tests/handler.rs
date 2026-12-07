@@ -758,11 +758,11 @@ async fn external_results_share_envelope() -> Result<(), TestError> {
     Ok(())
 }
 
-/// External result limits are independent of checkpoint limits and reject before mutation.
+/// External result envelopes use the configured payload limit and reject before mutation.
 #[tokio::test]
-async fn external_result_limit_is_independent() -> Result<(), TestError> {
+async fn external_result_limit_is_configured() -> Result<(), TestError> {
     let config = TaskConf::default()
-        .max_payload_bytes(32)
+        .max_payload_bytes(32768)
         .max_error_bytes(64 * 1024);
     let mut registry = TaskRegistry::new().with_config(config)?;
     registry.register(RegisteredTask::new(
@@ -858,9 +858,9 @@ fn output_validation_is_contained() {
     assert!(matches!(
         crate::tasks::store::normalize_outcome(
             TaskOutcome::CompleteWith {
-                output: "\"larger than checkpoint limit\"".into()
+                output: "\"small output\"".into()
             },
-            1,
+            128,
             100
         ),
         TaskOutcome::CompleteWith { .. }

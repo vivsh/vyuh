@@ -354,9 +354,13 @@ impl TaskStore for DbTaskStore {
         input: &str,
     ) -> Result<crate::tasks::PublishResult, TaskRuntimeError> {
         crate::tasks::publication::validate(topic)?;
-        crate::tasks::result::validate_resume(input)?;
-        self.publish_bounded(topic.as_bytes(), input, crate::tasks::publication::LIMIT)
-            .await
+        crate::tasks::result::validate_resume(input, self.runtime_conf.max_payload_bytes)?;
+        self.publish_bounded(
+            topic.as_bytes(),
+            input,
+            crate::tasks::publication::page_size(input.len()),
+        )
+        .await
     }
 
     async fn list_tasks(

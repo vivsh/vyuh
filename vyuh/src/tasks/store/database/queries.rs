@@ -99,6 +99,68 @@ impl db::DbExpression<bool> for CaseFoldLike {
     }
 }
 
+#[cfg(feature = "mysql")]
+/// Uncast MySQL derived-table parameters silently truncate above TEXT capacity.
+/// For wide batches only, reproduce the same primary-key join using typed text
+/// parameters. Field names are static projections owned by this module's callers.
+pub(super) async fn wide_update<R: db::Record>(
+    tx: &mut db::DbTransaction<'_>,
+    rows: &[R],
+    fields: &[&str],
+    batch: usize,
+    payload_bytes: impl Fn(&R) -> usize,
+) -> Result<u64, TaskRuntimeError> {
+    use db::DbSession as _;
+    let mut names = vec!["id"];
+    names.extend_from_slice(fields);
+    let first = names
+        .iter()
+        .map(|name| {
+            let param = match *name {
+                "state" | "last_result" | "resume_input" | "waiting_children" => {
+                    "CAST(? AS CHAR(16777216) CHARACTER SET utf8mb4)"
+                }
+                _ => "?",
+            };
+            format!("{param} AS {name}")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let other = format!(" UNION ALL SELECT {}", vec!["?"; names.len()].join(","));
+    let assignments = fields
+        .iter()
+        .map(|n| format!("t.{n}=v.{n}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut changed = 0;
+    let mut remaining = rows;
+    while !remaining.is_empty() {
+        let mut bytes = 0usize;
+        let mut count = 0;
+        for row in remaining.iter().take(batch.max(1)) {
+            let next = bytes.saturating_add(payload_bytes(row));
+            if count > 0 && next > 4 * 1024 * 1024 {
+                break;
+            }
+            bytes = next;
+            count += 1;
+        }
+        let (chunk, tail) = remaining.split_at(count);
+        remaining = tail;
+        let sql = format!(
+            "UPDATE vyuh_tasks AS t JOIN (SELECT {first}{}) AS v ON t.id=v.id SET {assignments}",
+            other.repeat(count - 1)
+        );
+        let mut args = db::Arguments::default();
+        for row in chunk {
+            row.record_bind_update_selected(&names, &mut args)
+                .map_err(db::DbError::from)?;
+        }
+        changed += tx.execute(db::Statement::new(&sql, args)).await?;
+    }
+    Ok(changed)
+}
+
 /// Builds a portable case-folded text predicate for required text columns.
 fn case_fold_like<T>(column: T, pattern: String) -> db::queries::Predicate
 where

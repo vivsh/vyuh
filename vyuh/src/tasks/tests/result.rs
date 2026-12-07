@@ -1,6 +1,7 @@
 use super::*;
+const RESULT_LIMIT: usize = crate::tasks::config::DEFAULT_PAYLOAD_BYTES;
 
-/// Counts the envelope and accepts exactly 32 KiB, rejecting the next byte.
+/// Counts the envelope and accepts exactly the default payload limit, rejecting the next byte.
 #[test]
 fn exact_result_limit() -> Result<(), TaskRuntimeError> {
     let value = "x".repeat(RESULT_LIMIT - 9);
@@ -9,12 +10,16 @@ fn exact_result_limit() -> Result<(), TaskRuntimeError> {
         super::super::TaskOutcome::CompleteWith { .. }
     ));
     assert!(matches!(
-        super::super::WorkState::complete(format!("{value}x")).into_outcome(),
+        super::super::outcome::normalize_outcome(
+            super::super::WorkState::complete(format!("{value}x")).into_outcome(),
+            RESULT_LIMIT,
+            8192
+        ),
         super::super::TaskOutcome::Fail { .. }
     ));
     let json = success(&serde_json::to_string(&value)?);
     assert_eq!(json.len(), RESULT_LIMIT);
-    validate_resume(&json)
+    validate_resume(&json, RESULT_LIMIT)
 }
 
 /// UTF-8 and escaping are measured as serialized bytes rather than characters.
@@ -22,11 +27,11 @@ fn exact_result_limit() -> Result<(), TaskRuntimeError> {
 fn escaped_result_limit() -> Result<(), TaskRuntimeError> {
     let output = serde_json::to_string(&"\u{0}é".repeat(9000))?;
     assert!(matches!(
-        validate_output(&output),
+        validate_output(&output, 32768),
         Err(TaskRuntimeError::ResultTooLarge { .. })
     ));
-    assert!(validate_resume("{\"Unexpected\":null}").is_err());
-    assert!(validate_output("invalid").is_err());
+    assert!(validate_resume("{\"Unexpected\":null}", RESULT_LIMIT).is_err());
+    assert!(validate_output("invalid", RESULT_LIMIT).is_err());
     Ok(())
 }
 
@@ -34,8 +39,8 @@ fn escaped_result_limit() -> Result<(), TaskRuntimeError> {
 #[test]
 fn failures_fit_envelope() -> Result<(), TaskRuntimeError> {
     let id = TaskId::new(uuid::Uuid::new_v4());
-    let encoded = failure(id, "\u{0}é".repeat(40_000));
-    validate_resume(&encoded)?;
+    let encoded = failure(id, "\u{0}é".repeat(40_000), 32768);
+    validate_resume(&encoded, 32768)?;
     let result = serde_json::from_str::<Result<(), TaskFailure>>(&encoded)?;
     let error = result
         .err()

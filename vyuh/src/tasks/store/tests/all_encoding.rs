@@ -7,7 +7,7 @@ fn envelope_boundaries() {
         let result = format!("{{\"Ok\":\"{}\"}}", "x".repeat(length));
         let mut buffer = String::from("{\"Ok\":[");
         assert_eq!(
-            append_result(&mut buffer, Some(&result), true).is_ok(),
+            append_result(&mut buffer, Some(&result), true, 32768).is_ok(),
             accepted
         );
         if accepted {
@@ -25,7 +25,7 @@ fn invalid_member_results() {
         (Some("{\"Ok\":1}"), false),
         (Some("{\"other\":1}"), true),
     ] {
-        assert!(append_result(&mut "{\"Ok\":[".into(), value, terminal).is_err());
+        assert!(append_result(&mut "{\"Ok\":[".into(), value, terminal, 32768).is_err());
     }
 }
 
@@ -53,14 +53,14 @@ fn shared_flush_error_cost() {
 
     let id = TaskId::new(uuid::Uuid::now_v7());
     for message in ["ordinary failure".into(), "\u{0}é".repeat(8192)] {
-        let actual = result::failure(id, message.clone()).len() * sharing::PAGE_SIZE;
+        let actual = result::failure(id, message.clone(), 32768).len() * sharing::PAGE_SIZE;
         for outcome in [
             TaskOutcome::fail(message.clone()),
             TaskOutcome::retry(message),
         ] {
             let estimated = sharing::fanout_bytes(&outcome);
             assert!(actual <= estimated);
-            assert!(estimated <= result::RESULT_LIMIT * sharing::PAGE_SIZE);
+            assert!(estimated <= sharing::FLUSH_FANOUT_BYTES);
         }
     }
 }
@@ -69,12 +69,12 @@ fn shared_flush_error_cost() {
 #[test]
 fn bounded_buffer_capacity() {
     let mut buffer = String::from("{\"Ok\":[");
-    while append_result(&mut buffer, Some("{\"Ok\":\"\\u0000é\"}"), true).is_ok() {
-        assert!(buffer.capacity() <= crate::tasks::result::RESULT_LIMIT);
+    while append_result(&mut buffer, Some("{\"Ok\":\"\\u0000é\"}"), true, 32768).is_ok() {
+        assert!(buffer.capacity() <= 32768);
     }
     buffer.push_str("]}");
-    assert!(buffer.len() <= crate::tasks::result::RESULT_LIMIT);
-    assert!(crate::tasks::result::validate_resume(&buffer).is_ok());
+    assert!(buffer.len() <= 32768);
+    assert!(crate::tasks::result::validate_resume(&buffer, 32768).is_ok());
 }
 
 /// Mixed registered handlers and kinds remain valid without weakening per-child validation.

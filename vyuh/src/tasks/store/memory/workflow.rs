@@ -34,8 +34,18 @@ impl MemoryTaskStore {
         let mut staged = Vec::with_capacity(writes.len());
         let mut receipts = Vec::with_capacity(writes.len());
         let mut topics = Vec::new();
+        let mut late = sharing::LateGroups::default();
+        let mut used = 0;
         for write in writes {
-            receipts.push(stage_write(&state, &mut staged, write, now, &mut topics)?);
+            receipts.push(stage_write(
+                &state,
+                &mut staged,
+                write,
+                now,
+                &mut topics,
+                &mut used,
+                &mut late,
+            )?);
         }
         let mut tasks = Vec::new();
         if let Some(conf) = &state.conf {
@@ -48,6 +58,7 @@ impl MemoryTaskStore {
                 }
             }
         }
+        staged.extend(late.drainers(topics.iter().filter_map(|(_, key)| key.as_deref())));
         append_tasks(&mut state, staged);
         install_topics(&mut state, topics);
         Ok((receipts, tasks))
@@ -150,8 +161,9 @@ fn run_turn(
     undo: &mut Vec<TaskRecord>,
 ) -> Result<(TaskPoll, CommitResult), TaskRuntimeError> {
     let mut rejected = Vec::new();
+    let mut used = 0;
     let (mut children, mut deliveries, waits, topics) =
-        commit_outcomes_state(state, commits, now, undo, &mut rejected)?;
+        commit_outcomes_state(state, commits, now, undo, &mut rejected, &mut used)?;
     let phases = state
         .lane_locks
         .iter()
@@ -176,6 +188,7 @@ fn run_turn(
         &mut deliveries,
         &mut wake_lanes,
         now,
+        &mut used,
     );
     wake_lanes.extend(finalize_workflow(state, children, deliveries, now));
     workflow::clear_terminal(state, undo);
@@ -209,13 +222,14 @@ fn complete_followers(
     deliveries: &mut Vec<(TaskId, TaskId, String)>,
     wake_lanes: &mut Vec<TaskLane>,
     now: chrono::DateTime<chrono::Utc>,
+    used: &mut usize,
 ) {
     for before in undo
         .iter()
         .filter(|row| matches!(row.share_role, ShareRole::Publisher | ShareRole::Drainer))
     {
         let drainer = before.share_role == ShareRole::Drainer;
-        let publisher = if drainer {
+        let (publisher, topic_id) = if drainer {
             if !state
                 .tasks
                 .iter()
@@ -223,12 +237,12 @@ fn complete_followers(
             {
                 continue;
             }
-            let Ok(id) = serde_json::from_str(&before.input) else {
+            let Ok(id) = sharing::source(&before.input, before.id) else {
                 continue;
             };
             id
         } else {
-            before.id
+            (before.id, before.id)
         };
         let Some((status, result)) = state
             .tasks
@@ -241,7 +255,9 @@ fn complete_followers(
         else {
             continue;
         };
-        if deliver_page(state, children, publisher, status, &result, deliveries, now) {
+        if deliver_page(
+            state, children, topic_id, status, &result, deliveries, now, used,
+        ) {
             if drainer {
                 checkpoint_drainer(state, before.id, wake_lanes, now);
             } else {
@@ -284,6 +300,7 @@ fn deliver_page(
     result: &str,
     deliveries: &mut Vec<(TaskId, TaskId, String)>,
     now: chrono::DateTime<chrono::Utc>,
+    used: &mut usize,
 ) -> bool {
     let topic = sharing::topic(publisher);
     let page = sharing::page_size(result.len());
@@ -300,8 +317,8 @@ fn deliver_page(
             continue;
         }
         count += 1;
-        if count > page {
-            break;
+        if count > page || sharing::take_page(used, result.len(), 1) == 0 {
+            return true;
         }
         state.topic_waits.remove(&row.id);
         sharing::complete(row, status, result, now);
@@ -318,6 +335,7 @@ pub(super) fn stage_outcomes(
     commits: &[TaskCommit],
     now: chrono::DateTime<chrono::Utc>,
     rejected: &mut Vec<TaskId>,
+    used: &mut usize,
 ) -> Result<
     (
         Vec<(usize, TaskRecord)>,
@@ -333,6 +351,7 @@ pub(super) fn stage_outcomes(
     let mut deliveries = Vec::new();
     let mut waits = Vec::new();
     let mut topics = Vec::new();
+    let mut late = sharing::LateGroups::default();
     let mut seen = std::collections::HashSet::with_capacity(commits.len());
     let affected = commits.iter().any(|c| {
         matches!(c.outcome(), Some(TaskOutcome::Select { .. }))
@@ -411,6 +430,8 @@ pub(super) fn stage_outcomes(
             &mut children,
             &mut deliveries,
             &mut topics,
+            used,
+            &mut late,
         )?;
         if let Some(TaskOutcome::Wait { topic, .. }) = commit.outcome()
             && task.status == TaskStatus::Suspended
@@ -443,6 +464,8 @@ pub(super) fn stage_outcomes(
                         &mut children,
                         &mut deliveries,
                         &mut topics,
+                        used,
+                        &mut late,
                     )?;
                     updates.push((offset, cancelled));
                 }
@@ -462,6 +485,7 @@ pub(super) fn stage_outcomes(
     if !obsolete.is_empty() {
         deliveries.retain(|(child, parent, _)| !obsolete.contains(&(*parent, *child)));
     }
+    children.extend(late.drainers(topics.iter().filter_map(|(_, key)| key.as_deref())));
     Ok((updates, children, deliveries, waits, topics))
 }
 
@@ -565,7 +589,7 @@ pub(super) fn publish(
     topic: &str,
     input: &str,
 ) -> crate::tasks::PublishResult {
-    use crate::tasks::publication::LIMIT;
+    let limit = crate::tasks::publication::page_size(input.len());
     let mut ordered = std::collections::BTreeSet::new();
     for (&id, _) in state
         .topic_waits
@@ -573,11 +597,11 @@ pub(super) fn publish(
         .filter(|(_, key)| key.as_slice() == topic.as_bytes())
     {
         ordered.insert(id);
-        if ordered.len() > LIMIT + 1 {
+        if ordered.len() > limit + 1 {
             ordered.pop_last();
         }
     }
-    let more = ordered.len() > LIMIT;
+    let more = ordered.len() > limit;
     let now = chrono::Utc::now();
     let mut resumed = 0;
     for task in &mut state.tasks {
@@ -622,6 +646,8 @@ fn staged_task(
     children: &mut Vec<TaskRecord>,
     deliveries: &mut Vec<(TaskId, TaskId, String)>,
     topics: &mut Vec<(TaskId, Option<Vec<u8>>)>,
+    used: &mut usize,
+    late: &mut sharing::LateGroups,
 ) -> Result<TaskRecord, TaskRuntimeError> {
     let conf = state
         .conf
@@ -637,7 +663,7 @@ fn staged_task(
         crate::tasks::store::transitions::cancellation()
     } else if task.share_role == ShareRole::Drainer
         && matches!(outcome, TaskOutcome::Complete)
-        && !serde_json::from_str::<TaskId>(&task.input).is_ok_and(|id| {
+        && !sharing::source(&task.input, task.id).is_ok_and(|(id, _)| {
             state.tasks.iter().any(|r| {
                 r.id == id
                     && r.share_role == ShareRole::Publisher
@@ -652,7 +678,9 @@ fn staged_task(
     {
         TaskOutcome::fail(error)
     } else {
-        prepare_spawn(state, &task, outcome, children, now, deliveries, topics)?
+        prepare_spawn(
+            state, &task, outcome, children, now, deliveries, topics, used, late,
+        )?
     };
     let retry = conf
         .lanes
@@ -660,7 +688,7 @@ fn staged_task(
         .find(|lane| lane.lane().as_str() == task.lane)
         .map(|lane| lane.retry_policy())
         .ok_or_else(|| TaskRuntimeError::UnknownLane(task.lane.clone()))?;
-    apply_outcome(&mut task, outcome, retry, now)?;
+    apply_outcome(&mut task, outcome, retry, now, conf.max_payload_bytes)?;
     if task.share_role != ShareRole::Subscriber {
         finalize_idempotency(&mut task, conf, now)?;
     }
@@ -677,13 +705,17 @@ fn prepare_spawn(
     now: chrono::DateTime<chrono::Utc>,
     deliveries: &mut Vec<(TaskId, TaskId, String)>,
     topics: &mut Vec<(TaskId, Option<Vec<u8>>)>,
+    used: &mut usize,
+    late: &mut sharing::LateGroups,
 ) -> Result<TaskOutcome, TaskRuntimeError> {
     if let TaskOutcome::All {
         state: checkpoint,
         children: group,
     } = outcome
     {
-        return workflow::prepare(state, parent, checkpoint, group, children, now, topics);
+        return workflow::prepare(
+            state, parent, checkpoint, group, children, now, topics, used, late,
+        );
     }
     let TaskOutcome::Spawn {
         state: checkpoint,
@@ -696,7 +728,7 @@ fn prepare_spawn(
     child.record.parent_id = Some(parent.id);
     child.record.root_id = Some(parent.root_id.unwrap_or(parent.id));
     child.record.node_id = None;
-    match stage_write(state, children, child, now, topics) {
+    match stage_write(state, children, child, now, topics, used, late) {
         Ok(TaskReceipt::Queued(_)) => {
             if let Some(child) = children.last() {
                 queue_delivery(child, deliveries)?;
@@ -738,6 +770,7 @@ pub(super) fn finalize_workflow(
         names.insert(child.lane.clone());
     }
     append_tasks(state, children);
+    let limit = state.payload_limit();
     let mut selecting = HashMap::<TaskId, HashMap<TaskId, String>>::new();
     let ordinary = deliveries
         .into_iter()
@@ -759,7 +792,7 @@ pub(super) fn finalize_workflow(
             continue;
         };
         if let Some(TaskWait::Select(members)) = state.waits.get_mut(&id) {
-            let outcome = crate::tasks::store::select::offer(id, members, |child| {
+            let outcome = crate::tasks::store::select::offer(id, members, limit, |child| {
                 finished
                     .get(&child)
                     .map(|r| (TaskStatus::Succeeded, Some(r.as_str())))
@@ -768,6 +801,7 @@ pub(super) fn finalize_workflow(
                 Some(crate::tasks::result::failure(
                     id,
                     "Invalid select member result".into(),
+                    limit,
                 ))
             }) {
                 parent.status = TaskStatus::Pending;
@@ -794,6 +828,7 @@ pub(super) fn finalize_workflow(
                     parent.resume_input = Some(crate::tasks::store::transitions::failure(
                         id,
                         "All completion counter underflow",
+                        limit,
                     ));
                     state.waits.remove(&id);
                 } else {
@@ -836,7 +871,7 @@ fn offer_select(
     parent: TaskId,
     members: &mut [crate::tasks::store::select::Member],
 ) -> Option<String> {
-    crate::tasks::store::select::offer(parent, members, |id| {
+    crate::tasks::store::select::offer(parent, members, state.payload_limit(), |id| {
         state
             .tasks
             .iter()
@@ -847,6 +882,7 @@ fn offer_select(
         Some(crate::tasks::result::failure(
             parent,
             "Invalid select member result".into(),
+            state.payload_limit(),
         ))
     })
 }
@@ -921,6 +957,8 @@ pub(super) fn prepare(
     children: &mut Vec<TaskRecord>,
     now: chrono::DateTime<chrono::Utc>,
     topics: &mut Vec<(TaskId, Option<Vec<u8>>)>,
+    used: &mut usize,
+    late: &mut sharing::LateGroups,
 ) -> Result<TaskOutcome, TaskRuntimeError> {
     let conf = state
         .conf
@@ -936,7 +974,7 @@ pub(super) fn prepare(
         child.record.root_id = Some(parent.root_id.unwrap_or(parent.id));
         child.record.node_id = None;
         if !matches!(
-            stage_write(state, children, child, now, topics),
+            stage_write(state, children, child, now, topics, used, late),
             Ok(TaskReceipt::Queued(_))
         ) {
             children.truncate(start);
@@ -1029,7 +1067,11 @@ pub(super) fn materialize(state: &mut MemoryState, poll: &mut TaskPoll) {
 /// Borrows terminal member bytes in submission order without copying all results.
 fn aggregate(state: &MemoryState, parent: TaskId, children: &[TaskId], remaining: i32) -> String {
     if remaining != 0 {
-        return crate::tasks::store::transitions::failure(parent, "All claimed before completion");
+        return crate::tasks::store::transitions::failure(
+            parent,
+            "All claimed before completion",
+            state.payload_limit(),
+        );
     }
     let mut buffer = String::from("{\"Ok\":[");
     for id in children {
@@ -1037,10 +1079,13 @@ fn aggregate(state: &MemoryState, parent: TaskId, children: &[TaskId], remaining
         let result = child.and_then(|task| task.last_result.as_deref());
         let terminal = child
             .is_some_and(|task| matches!(task.status, TaskStatus::Succeeded | TaskStatus::Failed));
-        if let Err(error) =
-            crate::tasks::store::transitions::append_result(&mut buffer, result, terminal)
-        {
-            return crate::tasks::store::transitions::failure(parent, error);
+        if let Err(error) = crate::tasks::store::transitions::append_result(
+            &mut buffer,
+            result,
+            terminal,
+            state.payload_limit(),
+        ) {
+            return crate::tasks::store::transitions::failure(parent, error, state.payload_limit());
         }
     }
     buffer.push_str("]}");

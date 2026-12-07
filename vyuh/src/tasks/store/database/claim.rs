@@ -184,7 +184,14 @@ impl DbTaskStore {
             lanes,
             wake_lanes: Vec::new(),
         };
-        super::workflow::materialize(transaction, waits, &mut poll, WRITE_CHUNK_SIZE).await?;
+        super::workflow::materialize(
+            transaction,
+            waits,
+            &mut poll,
+            WRITE_CHUNK_SIZE,
+            self.runtime_conf.max_payload_bytes,
+        )
+        .await?;
         Ok((poll, new_idle))
     }
 
@@ -387,6 +394,7 @@ impl DbTaskStore {
                 &crate::tasks::TaskOutcome::fail("Maximum task attempts exhausted"),
                 TaskRetry::default(),
                 now,
+                conf.max_payload_bytes,
             )?;
             row.node_id = None;
             row.updated_at = now;

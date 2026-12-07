@@ -286,6 +286,8 @@ impl TaskCommit {
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct TaskStoreConf {
+    /// Maximum serialized message bytes for this deployment.
+    pub max_payload_bytes: usize,
     /// Maximum members accepted in one atomic all-settled child group.
     pub max_all_children: usize,
     /// Stable handler names and classifications understood by this worker deployment.

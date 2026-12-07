@@ -46,12 +46,13 @@ async fn independent_claim_and_ingress() -> Result<(), TaskRuntimeError> {
 /// Admission preserves FIFO, leaves large publisher groups intact, and keeps ordinary capacity.
 #[tokio::test]
 async fn shared_flush_byte_budget() -> Result<(), TaskRuntimeError> {
-    use crate::tasks::{TaskOutcome, result::RESULT_LIMIT, store::transitions::validate_turn};
+    use crate::tasks::{TaskOutcome, store::transitions::validate_turn};
 
     let registry = Arc::new(TaskRegistry::new());
     let store = Arc::new(MemoryTaskStore::new(1024, registry.store_conf()?));
     let mut runner = TaskRunner::new(registry.client(store, Vec::new()))?;
     let node_id = uuid::Uuid::now_v7();
+    const RESULT_LIMIT: usize = 32768;
     let outcome = |publisher: bool, size: usize| TaskCommit::Outcome {
         from_select: false,
         fanout_bytes: publisher.then_some(size * crate::tasks::store::sharing::PAGE_SIZE),

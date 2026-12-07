@@ -45,6 +45,73 @@ async fn sqlite_local_sticky_upgrade() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "mysql")]
+/// Rehearses the offline widening on an isolated connection-local predecessor table.
+/// Previously stored bytes must survive, and each migrated column must accept 1 MiB.
+#[tokio::test]
+#[ignore = "requires a disposable MySQL or MariaDB URL"]
+async fn payload_widening_preserves_rows() -> Result<(), String> {
+    use db::sqlx::Connection as _;
+    let url = std::env::var("VYUH_TOPIC_TEST_URL").map_err(|e| e.to_string())?;
+    let mut conn = db::sqlx::MySqlConnection::connect(&url)
+        .await
+        .map_err(|e| e.to_string())?;
+    for sql in [
+        "CREATE TEMPORARY TABLE vyuh_tasks (input TEXT NOT NULL,state TEXT NULL,resume_input TEXT NULL,last_result TEXT NULL)",
+        "INSERT INTO vyuh_tasks VALUES ('old','checkpoint',NULL,'{\"Ok\":null}')",
+    ] {
+        db::sqlx::query(db::sqlx::AssertSqlSafe(sql))
+            .execute(&mut conn)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let (old, topics) = topic_migration()?;
+    let planner =
+        OfflinePlanner::new(dialect()).from_migrations(vec![old, topics, sharing_migration()?]);
+    let mut widening = Migration::from_yaml_str(include_str!(
+        "../../../../../migrations/task_protocol/mysql/0021_payload_capacity.yaml"
+    ))
+    .map_err(|e| e.to_string())?;
+    widening.id = "0021_payload_capacity".into();
+    for sql in planner
+        .sql_migrate(&[widening])
+        .map_err(|e| e.to_string())?
+    {
+        db::sqlx::query(db::sqlx::AssertSqlSafe(sql.as_str()))
+            .execute(&mut conn)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let old: (String, String, Option<String>, String) =
+        db::sqlx::query_as("SELECT input,state,resume_input,last_result FROM vyuh_tasks")
+            .fetch_one(&mut conn)
+            .await
+            .map_err(|e| e.to_string())?;
+    assert_eq!(
+        old,
+        (
+            "old".into(),
+            "checkpoint".into(),
+            None,
+            r#"{"Ok":null}"#.into()
+        )
+    );
+    let big = "é".repeat(1 << 19);
+    db::sqlx::query("INSERT INTO vyuh_tasks VALUES (?,?,?,?)")
+        .bind(&big)
+        .bind(&big)
+        .bind(&big)
+        .bind(&big)
+        .execute(&mut conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    let wide:(String,String,String,String)= db::sqlx::query_as("SELECT input,state,resume_input,last_result FROM vyuh_tasks WHERE resume_input IS NOT NULL").fetch_one(&mut conn).await.map_err(|e|e.to_string())?;
+    for column in [&wide.0, &wide.1, &wide.2, &wide.3] {
+        assert_eq!(column, &big);
+    }
+    Ok(())
+}
+
 /// Seeds each lifecycle status with legacy ownership and nontrivial checkpoint/join data.
 #[cfg(feature = "sqlite")]
 async fn seed_affinity(pool: &db::sqlx::SqlitePool, owner: uuid::Uuid) -> Result<(), String> {
@@ -135,6 +202,20 @@ pub(super) fn owner_schema() -> Result<db::Schema, String> {
 pub(super) fn before_topics() -> Result<db::Schema, String> {
     let mut schema = task_schema().map_err(|e| e.to_string())?;
     schema.tables.remove("vyuh_task_waits");
+    #[cfg(feature = "mysql")]
+    for field in &mut schema
+        .tables
+        .get_mut("vyuh_tasks")
+        .ok_or("missing tasks")?
+        .columns
+    {
+        if matches!(
+            field.name.as_str(),
+            "input" | "state" | "resume_input" | "last_result"
+        ) {
+            field.col_type = "text".into();
+        }
+    }
     let tasks = schema.tables.get_mut("vyuh_tasks").ok_or("missing tasks")?;
     tasks
         .columns
@@ -189,8 +270,19 @@ fn sharing_migration() -> Result<Migration, String> {
 #[test]
 fn publication_upgrade() -> Result<(), String> {
     let (previous, next) = topic_migration()?;
-    let planner =
-        OfflinePlanner::new(dialect()).from_migrations(vec![previous, next, sharing_migration()?]);
+    let history = vec![previous, next, sharing_migration()?];
+    #[cfg(feature = "mysql")]
+    let history = {
+        let mut history = history;
+        let mut widening = Migration::from_yaml_str(include_str!(
+            "../../../../../migrations/task_protocol/mysql/0021_payload_capacity.yaml"
+        ))
+        .map_err(|e| e.to_string())?;
+        widening.id = "0021_payload_capacity".into();
+        history.push(widening);
+        history
+    };
+    let planner = OfflinePlanner::new(dialect()).from_migrations(history);
     let desired = task_schema().map_err(|e| e.to_string())?;
     if let Some(diff) = planner
         .make_migration(desired, &[])

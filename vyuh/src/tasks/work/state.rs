@@ -19,7 +19,7 @@ enum WorkValue<T> {
 }
 
 impl<T> WorkState<T> {
-    /// Retains output until framework conversion. Serialization and the 32 KiB
+    /// Retains output until framework conversion. Serialization and the configured payload
     /// envelope limit are checked after return; failures terminally fail this task.
     pub fn complete(output: T) -> Self {
         Self {

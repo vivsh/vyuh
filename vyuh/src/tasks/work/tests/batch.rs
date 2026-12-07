@@ -20,3 +20,19 @@ fn batch_rejects_sleep() -> Result<(), crate::tasks::TaskRuntimeError> {
     ));
     Ok(())
 }
+/// Oversized uniform output becomes small independent failures before it can be copied per item.
+#[test]
+fn oversized_uniform_batch_is_rejected_before_expansion()
+-> Result<(), crate::tasks::TaskRuntimeError> {
+    let output = crate::tasks::TaskOutcome::CompleteWith {
+        output: format!("\"{}\"", "x".repeat(65_536)),
+    };
+    let outcomes = super::resolve_batch(crate::callables::DataBox::new(output), 128, 32_768)?;
+    assert_eq!(outcomes.len(), 128);
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| matches!(o, crate::tasks::TaskOutcome::Fail { .. }))
+    );
+    Ok(())
+}

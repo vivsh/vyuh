@@ -36,7 +36,7 @@ async fn drainer_execution() -> Result<(), String> {
     ));
     assert_eq!(
         commit.flush_cost().1,
-        crate::tasks::store::sharing::PAGE_SIZE * crate::tasks::result::RESULT_LIMIT
+        crate::tasks::store::sharing::FLUSH_FANOUT_BYTES
     );
     assert_eq!(
         runner.execution_slots.available_permits(),

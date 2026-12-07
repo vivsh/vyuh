@@ -198,11 +198,12 @@ pub(super) fn append_result(
     buffer: &mut String,
     result: Option<&str>,
     terminal: bool,
+    limit: usize,
 ) -> Result<(), &'static str> {
     let result = result
         .filter(|_| terminal)
         .ok_or("All child result is missing or nonterminal")?;
-    if crate::tasks::result::validate_resume(result).is_err() {
+    if crate::tasks::result::validate_resume(result, limit).is_err() {
         return Err("All child result is malformed");
     }
     let separator = usize::from(buffer.len() > 7);
@@ -211,15 +212,13 @@ pub(super) fn append_result(
         .saturating_add(separator)
         .saturating_add(result.len())
         .saturating_add(2)
-        > crate::tasks::result::RESULT_LIMIT
+        > limit
     {
-        return Err("All results exceed the 32768-byte resume limit");
+        return Err("All results exceed the configured resume limit");
     }
     let needed = buffer.len() + result.len() + separator + 2;
     if needed > buffer.capacity() {
-        let capacity = needed
-            .max(buffer.capacity().saturating_mul(2))
-            .min(crate::tasks::result::RESULT_LIMIT);
+        let capacity = needed.max(buffer.capacity().saturating_mul(2)).min(limit);
         buffer.reserve_exact(capacity - buffer.len());
     }
     if separator != 0 {
@@ -230,9 +229,9 @@ pub(super) fn append_result(
 }
 
 /// Produces an outer failure without altering accepted member results.
-pub(super) fn failure(parent: TaskId, message: &str) -> String {
+pub(super) fn failure(parent: TaskId, message: &str, limit: usize) -> String {
     tracing::error!(task_id = %parent, error = message, "Task all join failed");
-    crate::tasks::result::failure(parent, message.into())
+    crate::tasks::result::failure(parent, message.into(), limit)
 }
 
 #[cfg(test)]

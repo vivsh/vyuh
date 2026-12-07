@@ -120,7 +120,7 @@ impl DbTaskStore {
             receipts,
             topics,
             ..
-        } = super::shared::resolve(tx, writes, now).await?;
+        } = super::shared::resolve(tx, writes, now, &mut 0).await?;
         let tasks = self.admit_rows(&mut rows, delivery, now)?;
         #[cfg(any(feature = "postgres", feature = "sqlite"))]
         let rows = {

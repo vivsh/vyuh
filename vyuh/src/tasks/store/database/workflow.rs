@@ -70,7 +70,7 @@ pub(super) async fn prepare_children<const DEPENDENT: bool>(
         return Ok((Vec::new(), conflicts, waits));
     }
     if shared::requested(&writes) {
-        let resolved = shared::resolve(tx, writes, now).await?;
+        let resolved = shared::resolve(tx, writes, now, &mut deliveries.shared_bytes).await?;
         conflicts.extend(resolved.rejected);
         waits.retain(|wait| !conflicts.contains(&TaskId::new(wait.id)));
         stage_subscribers(tx, &resolved.rows, &mut waits, deliveries, now).await?;
@@ -238,6 +238,7 @@ fn resolve_children(
 /// Operation-local accepted terminal outcomes and private memberships awaiting installation.
 #[derive(Default)]
 pub(super) struct Deliveries {
+    pub(super) shared_bytes: usize,
     pub(super) parents: Vec<(TaskId, TaskId, String)>,
     pub(super) publishers: Vec<shared::PageSource>,
     pub(super) deferred: Vec<crate::tasks::TaskLane>,
@@ -297,9 +298,12 @@ pub(super) fn queue_delivery(
     } else if row.share_role == crate::tasks::models::ShareRole::Drainer as i16
         && row.status == TaskStatus::Succeeded.as_i16()
     {
+        let (publisher, topic_id) =
+            crate::tasks::store::sharing::source(&row.input, TaskId::new(row.id))?;
         deliveries.publishers.push(shared::PageSource::Drainer {
             id: row.id,
-            publisher: serde_json::from_str(&row.input)?,
+            publisher,
+            topic_id,
             lane: row.lane_name.clone(),
         });
     }
@@ -430,7 +434,16 @@ async fn resume_parents(
             .map(|p| (p.id, p.lane_name))
             .collect();
         if !selects.is_empty() {
-            super::selection::wake(tx, selects, &deliveries, now, batch_size, lanes).await?;
+            super::selection::wake(
+                tx,
+                selects,
+                &deliveries,
+                now,
+                batch_size,
+                lanes,
+                conf.max_payload_bytes,
+            )
+            .await?;
         }
         let joining = parents
             .iter()
@@ -445,7 +458,14 @@ async fn resume_parents(
                 continue;
             };
             let result = std::mem::take(result);
-            deliver(parent, count, result, now, &mut invalid);
+            deliver(
+                parent,
+                count,
+                result,
+                now,
+                &mut invalid,
+                conf.max_payload_bytes,
+            );
             if parent.status == TaskStatus::Pending.as_i16() {
                 lanes.insert(parent.lane_name.clone());
             }
@@ -525,6 +545,7 @@ fn deliver(
     result: String,
     now: DateTime<Utc>,
     invalid: &mut Vec<uuid::Uuid>,
+    limit: usize,
 ) {
     if parent.remaining_completions > 0 {
         match i32::try_from(count)
@@ -541,6 +562,7 @@ fn deliver(
                 parent.resume_input = Some(crate::tasks::store::transitions::failure(
                     TaskId::new(parent.id),
                     "All completion counter underflow",
+                    limit,
                 ));
                 invalid.push(parent.id);
                 parent.remaining_completions = 0;
@@ -589,6 +611,25 @@ async fn persist_scalar(
             names.extend(["node_id", "attempts", "step_attempts"]);
         }
         super::notify::update(tx, parents, &names, batch).await?;
+        return Ok(());
+    }
+    #[cfg(feature = "mysql")]
+    if parents.iter().any(|p| {
+        p.resume_input
+            .as_ref()
+            .is_some_and(|v| v.len() > u16::MAX as usize)
+    }) {
+        let mut names = vec!["status", "resume_input", "ready_at", "updated_at"];
+        if parents
+            .iter()
+            .any(|p| p.status == TaskStatus::Running.as_i16())
+        {
+            names.extend(["node_id", "attempts", "step_attempts"]);
+        }
+        super::queries::wide_update(tx, parents, &names, batch, |p| {
+            p.resume_input.as_ref().map_or(0, String::len)
+        })
+        .await?;
         return Ok(());
     }
     db::from(&table)
@@ -864,6 +905,7 @@ pub(super) async fn materialize(
     waits: Vec<(TaskId, String, i32)>,
     poll: &mut TaskPoll,
     batch: usize,
+    limit: usize,
 ) -> Result<(), TaskRuntimeError> {
     if waits.is_empty() {
         return Ok(());
@@ -888,12 +930,13 @@ pub(super) async fn materialize(
             }
         }
     }
-    collect(tx, &members, &mut patches, &mut errors, batch).await?;
+    collect(tx, &members, &mut patches, &mut errors, batch, limit).await?;
     for (index, patch) in patches.iter_mut().enumerate() {
         if let Some(error) = errors.get(&index) {
             patch.resume_input = Some(crate::tasks::store::transitions::failure(
                 TaskId::new(patch.id),
                 error,
+                limit,
             ));
         } else if let Some(buffer) = &mut patch.resume_input {
             buffer.push_str("]}");
@@ -909,6 +952,7 @@ async fn collect(
     patches: &mut [JoinInput],
     errors: &mut HashMap<usize, &'static str>,
     batch: usize,
+    limit: usize,
 ) -> Result<(), TaskRuntimeError> {
     for chunk in members.chunks(batch.clamp(1, QUERY_CHUNK_SIZE)) {
         let ids = chunk
@@ -936,9 +980,12 @@ async fn collect(
             };
             let child = rows.remove(&id.into_uuid());
             let result = child.as_ref().and_then(|row| row.last_result.as_deref());
-            if let Err(error) =
-                crate::tasks::store::transitions::append_result(buffer, result, child.is_some())
-            {
+            if let Err(error) = crate::tasks::store::transitions::append_result(
+                buffer,
+                result,
+                child.is_some(),
+                limit,
+            ) {
                 buffer.clear();
                 errors.insert(*index, error);
             }
@@ -976,18 +1023,39 @@ async fn persist_inputs(
     batch: usize,
 ) -> Result<(), TaskRuntimeError> {
     let table = JoinInput::table();
-    db::from(&table)
-        .update_many(
+    #[cfg(feature = "mysql")]
+    let wide = patches.iter().any(|p| {
+        p.resume_input
+            .as_ref()
+            .is_some_and(|v| v.len() > u16::MAX as usize)
+    });
+    #[cfg(not(feature = "mysql"))]
+    let wide = false;
+    if !wide {
+        db::from(&table)
+            .update_many(
+                &patches,
+                (
+                    &table.resume_input,
+                    &table.waiting_children,
+                    &table.remaining_completions,
+                ),
+            )
+            .batch_size(batch)
+            .exec(&mut *tx)
+            .await?;
+    }
+    #[cfg(feature = "mysql")]
+    if wide {
+        super::queries::wide_update(
+            tx,
             &patches,
-            (
-                &table.resume_input,
-                &table.waiting_children,
-                &table.remaining_completions,
-            ),
+            &["resume_input", "waiting_children", "remaining_completions"],
+            batch,
+            |p| p.resume_input.as_ref().map_or(0, String::len),
         )
-        .batch_size(batch)
-        .exec(tx)
         .await?;
+    }
     let mut inputs = patches
         .into_iter()
         .map(|patch| (TaskId::new(patch.id), patch.resume_input))

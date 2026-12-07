@@ -144,22 +144,17 @@ async fn batch_serialization_isolation() -> Result<(), String> {
     let outcomes = task
         .execute_many(test_site().await.map_err(|e| e.to_string())?, records)
         .await;
+    let outcomes = outcomes
+        .into_iter()
+        .map(|r| crate::tasks::outcome::normalize_outcome(r.outcome, 32_768, 8192))
+        .collect::<Vec<_>>();
     assert!(matches!(
-        outcomes.first().map(|r| &r.outcome),
+        outcomes.first(),
         Some(TaskOutcome::CompleteWith { .. })
     ));
-    assert!(matches!(
-        outcomes.get(1).map(|r| &r.outcome),
-        Some(TaskOutcome::Fail { .. })
-    ));
-    assert!(matches!(
-        outcomes.get(2).map(|r| &r.outcome),
-        Some(TaskOutcome::Fail { .. })
-    ));
-    assert!(matches!(
-        outcomes.get(3).map(|r| &r.outcome),
-        Some(TaskOutcome::Retry { .. })
-    ));
+    assert!(matches!(outcomes.get(1), Some(TaskOutcome::Fail { .. })));
+    assert!(matches!(outcomes.get(2), Some(TaskOutcome::Fail { .. })));
+    assert!(matches!(outcomes.get(3), Some(TaskOutcome::Retry { .. })));
     Ok(())
 }
 
@@ -180,7 +175,11 @@ async fn serialization_errors_are_terminal() -> Result<(), String> {
     ));
     for value in ["\u{0}".repeat(6000), "é".repeat(20_000)] {
         assert!(matches!(
-            WorkState::complete(value).into_outcome(),
+            crate::tasks::outcome::normalize_outcome(
+                WorkState::complete(value).into_outcome(),
+                32_768,
+                8192
+            ),
             TaskOutcome::Fail { .. }
         ));
     }

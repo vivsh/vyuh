@@ -215,11 +215,11 @@ fn result_envelope_boundaries() -> Result<(), TaskRuntimeError> {
     for (length, accepted) in [(32_750, true), (32_751, false)] {
         let json = format!(r#"{{"Ok":[{{"Ok":"{}"}}]}}"#, "x".repeat(length));
         assert_eq!(
-            crate::tasks::result::validate_resume(&json).is_ok(),
+            crate::tasks::result::validate_resume(&json, 32768).is_ok(),
             accepted
         );
         if accepted {
-            assert_eq!(json.len(), crate::tasks::result::RESULT_LIMIT);
+            assert_eq!(json.len(), 32768);
             let outer: Result<FlowAllOut, TaskFailure> = serde_json::from_str(&json)?;
             assert!(outer.is_ok_and(
                 |items| matches!(items.decode::<String>(0), Ok(Ok(value)) if value.len() == length)

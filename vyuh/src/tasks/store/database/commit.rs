@@ -68,7 +68,7 @@ impl DbTaskStore {
         id: TaskId,
         input: String,
     ) -> Result<bool, TaskRuntimeError> {
-        crate::tasks::result::validate_resume(&input)?;
+        crate::tasks::result::validate_resume(&input, self.runtime_conf.max_payload_bytes)?;
         let mut transaction = self.pool.begin().await?;
         let now = statement_now(&mut transaction).await?;
         #[cfg(feature = "mysql")]
@@ -567,6 +567,7 @@ pub(super) fn apply_outcome(
     outcome: &TaskOutcome,
     retry: TaskRetry,
     now: DateTime<Utc>,
+    limit: usize,
 ) -> Result<(), TaskRuntimeError> {
     let cancellation = row
         .cancelled
@@ -574,8 +575,8 @@ pub(super) fn apply_outcome(
     let outcome = cancellation.as_ref().unwrap_or(outcome);
     let preserve_resume = matches!(outcome, TaskOutcome::Retry { .. });
     match outcome {
-        TaskOutcome::Complete => finish(row, TaskStatus::Succeeded, None, now),
-        TaskOutcome::CompleteWith { output } => complete_output(row, output, now),
+        TaskOutcome::Complete => finish(row, TaskStatus::Succeeded, None, now, limit),
+        TaskOutcome::CompleteWith { output } => complete_output(row, output, now, limit),
         TaskOutcome::Suspend { state }
         | TaskOutcome::Wait { state, .. }
         | TaskOutcome::Spawn { state, .. }
@@ -602,8 +603,10 @@ pub(super) fn apply_outcome(
                 "task sleep duration",
             )?);
         }
-        TaskOutcome::Retry { error } => apply_retry(row, retry, error.clone(), now)?,
-        TaskOutcome::Fail { error } => finish(row, TaskStatus::Failed, Some(error.clone()), now),
+        TaskOutcome::Retry { error } => apply_retry(row, retry, error.clone(), now, limit)?,
+        TaskOutcome::Fail { error } => {
+            finish(row, TaskStatus::Failed, Some(error.clone()), now, limit)
+        }
     }
     if !preserve_resume {
         row.resume_input = None;
@@ -614,15 +617,15 @@ pub(super) fn apply_outcome(
 }
 
 /// Persists validated output or contains invalid low-level output as a terminal failure.
-fn complete_output(row: &mut TaskRow, output: &str, now: DateTime<Utc>) {
-    match crate::tasks::result::validate_output(output) {
+fn complete_output(row: &mut TaskRow, output: &str, now: DateTime<Utc>, limit: usize) {
+    match crate::tasks::result::validate_output(output, limit) {
         Ok(()) => {
             row.status = TaskStatus::Succeeded.as_i16();
             row.ready_at = None;
             row.completed_at = Some(now);
             row.last_result = Some(crate::tasks::result::success(output));
         }
-        Err(error) => finish(row, TaskStatus::Failed, Some(error.to_string()), now),
+        Err(error) => finish(row, TaskStatus::Failed, Some(error.to_string()), now, limit),
     }
 }
 
@@ -632,12 +635,17 @@ fn apply_retry(
     retry: TaskRetry,
     error: String,
     now: DateTime<Utc>,
+    limit: usize,
 ) -> Result<(), TaskRuntimeError> {
     if retry.exhausted(row.step_attempts)? {
-        finish(row, TaskStatus::Failed, Some(error), now);
+        finish(row, TaskStatus::Failed, Some(error), now, limit);
     } else {
         row.status = TaskStatus::Pending.as_i16();
-        row.last_result = Some(crate::tasks::result::failure(TaskId::new(row.id), error));
+        row.last_result = Some(crate::tasks::result::failure(
+            TaskId::new(row.id),
+            error,
+            limit,
+        ));
         row.ready_at = Some(add_time(
             now,
             chrono_duration(retry.delay(row.step_attempts)?)?,
@@ -663,10 +671,11 @@ pub(super) fn finish(
     status: TaskStatus,
     error: Option<String>,
     now: DateTime<Utc>,
+    limit: usize,
 ) {
     row.status = status.as_i16();
     row.last_result = Some(match error {
-        Some(error) => crate::tasks::result::failure(TaskId::new(row.id), error),
+        Some(error) => crate::tasks::result::failure(TaskId::new(row.id), error, limit),
         None => crate::tasks::result::UNIT_RESULT.into(),
     });
     row.ready_at = None;
@@ -868,7 +877,8 @@ pub(super) async fn batch_update_rows(
         &table.idempotency_expires_at,
     )
         .into_column_refs();
-    if rows.iter().any(|row| row.cancelled) {
+    let cancelled = rows.iter().any(|row| row.cancelled);
+    if cancelled {
         columns.extend((&table.cancelled).into_column_refs());
     }
     #[cfg(any(feature = "postgres", feature = "sqlite"))]
@@ -879,24 +889,7 @@ pub(super) async fn batch_update_rows(
     }
     #[cfg(feature = "postgres")]
     let changed = if rows.iter().any(|row| row.status == 0) {
-        let mut names = vec![
-            "status",
-            "state",
-            "resume_input",
-            "step_attempts",
-            "last_result",
-            "ready_at",
-            "completed_at",
-            "node_id",
-            "updated_at",
-            "idempotency_expires_at",
-        ];
-        if rows.iter().any(|row| row.cancelled) {
-            names.push("cancelled");
-        }
-        if releases_hold {
-            names.push("idempotency_held");
-        }
+        let names = lifecycle_columns(cancelled, releases_hold);
         super::notify::update(transaction, rows, &names, batch_size).await?
     } else {
         db::from(&table)
@@ -905,12 +898,31 @@ pub(super) async fn batch_update_rows(
             .exec(&mut *transaction)
             .await?
     };
+    #[cfg(feature = "mysql")]
+    let wide = if rows
+        .iter()
+        .any(|r| mysql_payload_bytes(r) > u16::MAX as usize)
+    {
+        let names = lifecycle_columns(cancelled, false);
+        Some(
+            super::queries::wide_update(transaction, rows, &names, batch_size, mysql_payload_bytes)
+                .await?,
+        )
+    } else {
+        None
+    };
+    #[cfg(feature = "sqlite")]
+    let wide = None;
     #[cfg(not(feature = "postgres"))]
-    let changed = db::from(&table)
-        .update_many(rows, columns)
-        .batch_size(batch_size)
-        .exec(&mut *transaction)
-        .await?;
+    let changed = if let Some(changed) = wide {
+        changed
+    } else {
+        db::from(&table)
+            .update_many(rows, columns)
+            .batch_size(batch_size)
+            .exec(&mut *transaction)
+            .await?
+    };
     if changed != rows.len() as u64 {
         return Err(TaskRuntimeError::TaskExecutionError(
             "task outcome batch changed an unexpected number of rows".into(),
@@ -926,6 +938,37 @@ pub(super) async fn batch_update_rows(
         .collect::<Vec<_>>();
     super::workflow::clear(transaction, &terminal_waits, batch_size).await?;
     Ok(())
+}
+
+#[cfg(any(feature = "mysql", feature = "postgres"))]
+/// Field selection shared by typed large writes and commit-atomic PostgreSQL notifications.
+fn lifecycle_columns(cancelled: bool, release_hold: bool) -> Vec<&'static str> {
+    let mut names = vec![
+        "status",
+        "state",
+        "resume_input",
+        "step_attempts",
+        "last_result",
+        "ready_at",
+        "completed_at",
+        "node_id",
+        "updated_at",
+        "idempotency_expires_at",
+    ];
+    if cancelled {
+        names.push("cancelled");
+    }
+    if release_hold {
+        names.push("idempotency_held");
+    }
+    names
+}
+
+#[cfg(feature = "mysql")]
+fn mysql_payload_bytes(row: &TaskRow) -> usize {
+    row.state.as_ref().map_or(0, String::len)
+        + row.resume_input.as_ref().map_or(0, String::len)
+        + row.last_result.as_ref().map_or(0, String::len)
 }
 
 pub(super) fn chrono_duration(duration: Duration) -> Result<chrono::Duration, TaskRuntimeError> {
@@ -977,7 +1020,7 @@ pub(super) fn apply_owned_outcomes(
             topics.push((row.id, Some(topic.as_bytes().to_vec())));
         }
         let retry = lane_retry(&conf.lanes, &row.lane_name)?;
-        apply_outcome(row, outcome, retry, now)?;
+        apply_outcome(row, outcome, retry, now, conf.max_payload_bytes)?;
         queue_delivery(row, deliveries)?;
     }
     Ok(())

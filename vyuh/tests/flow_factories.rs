@@ -225,3 +225,116 @@ enum TestError {
     #[error(transparent)]
     Timeout(#[from] tokio::time::error::Elapsed),
 }
+
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+struct StartHub(u32);
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+struct BuildSpec(u32);
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+struct NestedSpec {
+    units: u32,
+    body: String,
+}
+
+fn spec_body(units: u32) -> String {
+    "é\\\"\n".repeat(units as usize)
+}
+
+#[bundles::work]
+async fn build_spec(input: Data<BuildSpec>) -> NestedSpec {
+    let units = input.0.0;
+    NestedSpec {
+        units,
+        body: spec_body(units),
+    }
+}
+
+struct RootHub;
+struct NestedHub;
+
+impl Flow for RootHub {
+    type Input = StartHub;
+    type Output = u32;
+    type Checkpoint = bool;
+    type Resume = serde_json::Value;
+
+    fn advance(
+        &self,
+        _: TaskId,
+        input: Data<StartHub>,
+        step: Continuation<bool, Self::Resume>,
+    ) -> Result<FlowState<u32>, FlowError> {
+        match step.into_parts() {
+            (None, None) => Ok(FlowState::spawn(BuildSpec(input.0.0), false)?),
+            (Some(false), Some(result)) => {
+                let spec: NestedSpec =
+                    serde_json::from_value(result?).map_err(|e| FlowError::fail(e.to_string()))?;
+                Ok(FlowState::spawn(spec, true)?)
+            }
+            (Some(true), Some(result)) => Ok(FlowState::complete(
+                serde_json::from_value(result?).map_err(|e| FlowError::fail(e.to_string()))?,
+            )),
+            _ => Err(FlowError::fail("unexpected Hub checkpoint")),
+        }
+    }
+}
+
+impl Flow for NestedHub {
+    type Input = NestedSpec;
+    type Output = u32;
+    type Checkpoint = ();
+    type Resume = ();
+    fn advance(
+        &self,
+        _: TaskId,
+        input: Data<NestedSpec>,
+        _: Continuation<(), ()>,
+    ) -> Result<FlowState<u32>, FlowError> {
+        if input.body != spec_body(input.units) {
+            return Err(FlowError::fail("nested Hub received altered specification"));
+        }
+        Ok(FlowState::complete(input.units))
+    }
+}
+
+/// Forces the Hub to resume from stored results on a non-sticky lane, never from local cache.
+#[tokio::test]
+async fn large_spoke_handoff() -> Result<(), TestError> {
+    for (limit, units, accepted) in [
+        (None, 48_000, true),
+        (None, 185_000, false),
+        (Some(2 << 20), 185_000, true),
+    ] {
+        let mut conf = TaskConf::default()
+            .poll_interval(Duration::from_millis(5))
+            .lane(vyuh::tasks::TaskLaneConf::new(vyuh::tasks::DEFAULT_TASK_LANE, 2).sticky(false));
+        if let Some(limit) = limit {
+            conf = conf.max_payload_bytes(limit);
+        }
+        let site = Site::build(
+            SiteConf::default().log_init(false).tasks(conf),
+            bundles::bundle([
+                bundles::flow(|| RootHub, FlowConf::new("root_hub")),
+                bundles::flow(|| NestedHub, FlowConf::new("nested_hub")),
+                __bundle_part_build_spec(),
+            ]),
+        )
+        .await?;
+        let runtime = vyuh::testing::TestSite::new(site.clone());
+        runtime.start_runtime().await?;
+        let root = site
+            .tasks()
+            .submit(StartHub(units))
+            .await?
+            .id()
+            .ok_or_else(|| TaskRuntimeError::TaskExecutionError("missing root".into()))?;
+        let result = wait_output(&site, root).await?;
+        if accepted {
+            assert_eq!(result, Some(Ok(units)));
+        } else {
+            assert!(matches!(result, Some(Err(_))));
+        }
+        runtime.shutdown_and_wait().await;
+    }
+    Ok(())
+}

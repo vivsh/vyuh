@@ -254,10 +254,7 @@ async fn packed_shared_results() -> Result<(), String> {
         .flat_map(|lane| lane.tasks)
         .find(|task| task.id == ok)
         .ok_or("success publisher was not claimed")?;
-    let output = format!(
-        "\"{}\"",
-        "é".repeat((crate::tasks::result::RESULT_LIMIT - 9) / 2) + "x"
-    );
+    let output = format!("\"{}\"", "é".repeat((32768 - 9) / 2) + "x");
     let commits = [
         fixture::output(
             &publisher,
@@ -273,10 +270,7 @@ async fn packed_shared_results() -> Result<(), String> {
     assert!(committed.rejected.is_empty());
     let success = stored(&store, ok).await?;
     let failure = stored(&store, failed).await?;
-    assert_eq!(
-        success.last_result.as_ref().map(String::len),
-        Some(crate::tasks::result::RESULT_LIMIT)
-    );
+    assert_eq!(success.last_result.as_ref().map(String::len), Some(32768));
     check_shared_results(&store, [ok0, ok1], &success, TaskStatus::Succeeded).await?;
     check_shared_results(&store, [err0, err1], &failure, TaskStatus::Failed).await?;
     remaining_waits(&store, [wait0, wait1]).await
@@ -589,7 +583,8 @@ fn payload() -> Result<String, String> {
     }
     result.push_str(r#""}"#);
     assert_eq!(result.len(), 32768);
-    crate::tasks::result::validate_resume(&result).map_err(error)?;
+    crate::tasks::result::validate_resume(&result, crate::tasks::config::DEFAULT_PAYLOAD_BYTES)
+        .map_err(error)?;
     Ok(result)
 }
 

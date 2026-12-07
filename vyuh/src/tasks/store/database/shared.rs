@@ -43,6 +43,7 @@ pub(super) async fn resolve(
     tx: &mut db::DbTransaction<'_>,
     writes: Vec<TaskWrite>,
     now: DateTime<Utc>,
+    used: &mut usize,
 ) -> Result<Resolved, TaskRuntimeError> {
     let (prepared, mut keys) = submit::prepare_writes(writes, now)?;
     keys.sort_by(|a, b| (&a.task_name, &a.key_value).cmp(&(&b.task_name, &b.key_value)));
@@ -71,6 +72,7 @@ pub(super) async fn resolve(
         topics: Vec::new(),
     };
     let mut dependencies = HashMap::<TaskId, Vec<TaskId>>::new();
+    let mut late = sharing::LateGroups::default();
     for entry in prepared {
         let owner = entry
             .owner_key
@@ -81,6 +83,8 @@ pub(super) async fn resolve(
         resolve_one(
             &mut result,
             &mut dependencies,
+            used,
+            &mut late,
             record,
             owner,
             owner.is_some_and(|row| inserted.contains(&row.id.into_uuid())),
@@ -89,6 +93,14 @@ pub(super) async fn resolve(
     }
     reject_dependents(&mut result.rejected, dependencies);
     discard(tx, &mut result, &inserted).await?;
+    let drainers: Vec<_> = late
+        .drainers(result.topics.iter().filter_map(|(_, key)| key.as_deref()))
+        .into_iter()
+        .map(TaskRow::from)
+        .collect();
+    if !drainers.is_empty() {
+        insert(tx, &drainers, false).await?;
+    }
     Ok(result)
 }
 
@@ -96,6 +108,8 @@ pub(super) async fn resolve(
 fn resolve_one(
     result: &mut Resolved,
     dependencies: &mut HashMap<TaskId, Vec<TaskId>>,
+    used: &mut usize,
+    late: &mut sharing::LateGroups,
     mut record: TaskRecord,
     owner: Option<&TaskRecord>,
     provisional: bool,
@@ -110,7 +124,7 @@ fn resolve_one(
             }
             return Ok(());
         }
-        if let Some(topic) = sharing::subscribe(&mut record, owner, now)? {
+        if let Some(topic) = sharing::subscribe(&mut record, owner, used, late, now)? {
             result.topics.push((id.into_uuid(), Some(topic)));
         }
         if provisional
@@ -480,6 +494,7 @@ pub(super) enum PageSource {
     Drainer {
         id: Uuid,
         publisher: TaskId,
+        topic_id: TaskId,
         lane: String,
     },
 }
@@ -564,7 +579,7 @@ pub(super) async fn publish(
     }
     let (results, sources) = page_sources(tx, &mut deliveries.publishers).await?;
     let mut members = waiters(tx, &results).await?;
-    let overflow = page_overflow(&mut members, &results);
+    let overflow = page_overflow(&mut members, &results, deliveries.shared_bytes);
     #[cfg(feature = "mysql")]
     let members = {
         let tasks = lock_ids(tx, members.iter().map(|member| member.1).collect(), true).await?;
@@ -593,10 +608,11 @@ async fn page_sources(
     tx: &mut db::DbTransaction<'_>,
     pending: &mut Vec<PageSource>,
 ) -> Result<(PublisherResults, PageOwners), TaskRuntimeError> {
-    let mut results = retained_results(tx, pending).await?;
+    let retained = retained_results(tx, pending).await?;
+    let mut results = HashMap::new();
     let mut sources = HashMap::new();
     for source in pending.drain(..) {
-        let (publisher, lane, drainer) = match source {
+        let (publisher, topic_id, lane, drainer) = match source {
             PageSource::Publisher {
                 id,
                 status,
@@ -604,15 +620,22 @@ async fn page_sources(
                 lane,
             } => {
                 results.insert(sharing::topic(id), (status, result));
-                (id, lane, None)
+                (id, id, lane, None)
             }
             PageSource::Drainer {
                 id,
                 publisher,
+                topic_id,
                 lane,
-            } => (publisher, lane, Some(id)),
+            } => {
+                let row = retained
+                    .get(&sharing::topic(publisher))
+                    .ok_or_else(|| invariant("Shared drainer publisher result missing"))?;
+                results.insert(sharing::topic(topic_id), row.clone());
+                (publisher, topic_id, lane, Some(id))
+            }
         };
-        let topic = sharing::topic(publisher);
+        let topic = sharing::topic(topic_id);
         if !results.contains_key(&topic) {
             return Err(invariant("Shared drainer publisher result missing"));
         }
@@ -622,19 +645,28 @@ async fn page_sources(
 }
 
 /// Separates one overflow sentinel per topic; the sentinel remains a waiting subscriber.
-fn page_overflow(members: &mut Vec<Subscriber>, results: &PublisherResults) -> Vec<Vec<u8>> {
+fn page_overflow(
+    members: &mut Vec<Subscriber>,
+    results: &PublisherResults,
+    mut used: usize,
+) -> Vec<Vec<u8>> {
     let mut seen = HashMap::new();
     let mut overflow = Vec::new();
+    let mut blocked = HashSet::new();
     members.retain(|member| {
         let count = seen.entry(member.0.clone()).or_insert(0);
         *count += 1;
         let more = results
             .get(&member.0)
             .is_some_and(|(_, result)| *count > sharing::page_size(result.len()));
-        if more {
+        let fits = !more
+            && results
+                .get(&member.0)
+                .is_some_and(|(_, r)| sharing::take_page(&mut used, r.len(), 1) == 1);
+        if !fits && blocked.insert(member.0.clone()) {
             overflow.push(member.0.clone());
         }
-        !more
+        fits
     });
     overflow
 }
@@ -795,19 +827,38 @@ async fn publish_rows(
     }
     writes.sort_unstable_by_key(|write| write.id);
     let table = <SubscriberWrite as db::Model>::table();
-    db::from(&table)
-        .update_many(
+    #[cfg(feature = "mysql")]
+    let wide = writes
+        .iter()
+        .any(|r| r.last_result.len() > u16::MAX as usize);
+    #[cfg(not(feature = "mysql"))]
+    let wide = false;
+    if !wide {
+        db::from(&table)
+            .update_many(
+                &writes,
+                (
+                    &table.status,
+                    &table.last_result,
+                    &table.updated_at,
+                    &table.completed_at,
+                ),
+            )
+            .batch_size(WRITE_CHUNK_SIZE)
+            .exec(tx)
+            .await?;
+    }
+    #[cfg(feature = "mysql")]
+    if wide {
+        super::queries::wide_update(
+            tx,
             &writes,
-            (
-                &table.status,
-                &table.last_result,
-                &table.updated_at,
-                &table.completed_at,
-            ),
+            &["status", "last_result", "updated_at", "completed_at"],
+            WRITE_CHUNK_SIZE,
+            |r| r.last_result.len(),
         )
-        .batch_size(WRITE_CHUNK_SIZE)
-        .exec(tx)
         .await?;
+    }
     super::publication::store_changes(tx, writes.into_iter().map(|row| (row.id, None)).collect())
         .await
 }

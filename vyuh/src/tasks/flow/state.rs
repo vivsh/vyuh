@@ -126,7 +126,7 @@ impl<T> FlowState<T> {
     }
 
     /// Completes with a persisted value, also delivered to an awaiting parent.
-    /// Serialization and the 32 KiB limit are validated after return; invalid output
+    /// Serialization and the configured payload limit are validated after return; invalid output
     /// terminally fails the task without affecting other outcomes in the flush.
     pub fn complete(output: T) -> Self {
         Self {

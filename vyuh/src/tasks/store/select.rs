@@ -84,6 +84,7 @@ pub(super) fn reconcile<'a, 'b>(
 pub(super) fn offer<'a>(
     parent: TaskId,
     members: &mut [Member],
+    limit: usize,
     mut terminal: impl FnMut(TaskId) -> Option<(TaskStatus, Option<&'a str>)>,
 ) -> Result<Option<String>, TaskRuntimeError> {
     for (index, member) in members.iter_mut().enumerate().filter(|(_, m)| !m.offered) {
@@ -94,17 +95,23 @@ pub(super) fn offer<'a>(
             continue;
         }
         member.offered = true;
-        let Some(result) = result.filter(|r| crate::tasks::result::validate_resume(r).is_ok())
+        let Some(result) =
+            result.filter(|r| crate::tasks::result::validate_resume(r, limit).is_ok())
         else {
             return Ok(Some(crate::tasks::result::failure(
                 parent,
                 "Invalid select member result".into(),
+                limit,
             )));
         };
         let prefix = format!("{{\"Ok\":[{index},");
         let size = prefix.len() + result.len() + 2;
-        let resume = if size > crate::tasks::result::RESULT_LIMIT {
-            crate::tasks::result::failure(parent, "Select result exceeds the resume limit".into())
+        let resume = if size > limit {
+            crate::tasks::result::failure(
+                parent,
+                "Select result exceeds the resume limit".into(),
+                limit,
+            )
         } else {
             let mut resume = String::with_capacity(size);
             resume.push_str(&prefix);

@@ -27,7 +27,8 @@ type WorkHandler = Callable<WorkContext, Error>;
 
 type BatchHandler = Callable<BatchWorkContext, Error>;
 type BatchDecoder = fn(Vec<Arc<TaskRecord>>, crate::OperationId) -> DecodedBatch;
-type BatchOutcome = fn(callables::DataBox, usize) -> Result<Vec<TaskOutcome>, TaskRuntimeError>;
+type BatchOutcome =
+    fn(callables::DataBox, usize, usize) -> Result<Vec<TaskOutcome>, TaskRuntimeError>;
 
 /// Consumes prepared outcomes without copying successful output strings.
 pub(in crate::tasks) fn prepared_outcome(
@@ -349,8 +350,9 @@ async fn call_batch(
     record: Option<&TaskRecord>,
 ) -> Vec<TaskOutcome> {
     let operation_id = context.operation_id;
+    let limit = context.site.conf().tasks.payload_limit();
     match handler.call(context).await {
-        Ok(data) => match outcome(data, expected) {
+        Ok(data) => match outcome(data, expected, limit) {
             Ok(outcomes) => outcomes,
             Err(error) => {
                 log_batch_error(record, operation_id, expected, &error);

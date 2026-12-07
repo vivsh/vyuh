@@ -38,6 +38,16 @@ pub(super) struct MemoryState {
     pub(super) topic_waits: HashMap<TaskId, Vec<u8>>,
 }
 
+impl MemoryState {
+    pub(super) fn payload_limit(&self) -> usize {
+        self.conf
+            .as_ref()
+            .map_or(crate::tasks::config::DEFAULT_PAYLOAD_BYTES, |c| {
+                c.max_payload_bytes
+            })
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct MemoryLaneLock {
     pub(super) owner_id: Option<String>,
@@ -353,11 +363,23 @@ impl TaskStore for MemoryTaskStore {
         let mut staged = Vec::with_capacity(writes.len());
         let mut receipts = Vec::with_capacity(writes.len());
         let mut topics = Vec::new();
+        let mut late = sharing::LateGroups::default();
+        let mut used = 0;
         for write in writes {
-            let receipt = stage_write(&state, &mut staged, write, now, &mut topics)?;
+            let receipt = stage_write(
+                &state,
+                &mut staged,
+                write,
+                now,
+                &mut topics,
+                &mut used,
+                &mut late,
+            )?;
             receipts.push(receipt);
         }
         append_tasks(&mut state, staged);
+        let drainers = late.drainers(topics.iter().filter_map(|(_, key)| key.as_deref()));
+        append_tasks(&mut state, drainers);
         workflow::install_topics(&mut state, topics);
         Ok(receipts)
     }
@@ -406,7 +428,15 @@ impl TaskStore for MemoryTaskStore {
         validate_write_lanes(&state, std::slice::from_ref(&scheduled.write))?;
         let now = chrono::Utc::now();
         let mut staged = Vec::with_capacity(1);
-        let receipt = stage_write(&state, &mut staged, scheduled.write, now, &mut Vec::new())?;
+        let receipt = stage_write(
+            &state,
+            &mut staged,
+            scheduled.write,
+            now,
+            &mut Vec::new(),
+            &mut 0,
+            &mut Default::default(),
+        )?;
         append_tasks(&mut state, staged);
         state
             .schedules
@@ -477,8 +507,9 @@ impl TaskStore for MemoryTaskStore {
     }
 
     async fn resume(&self, id: TaskId, input: String) -> Result<bool, TaskRuntimeError> {
-        crate::tasks::result::validate_resume(&input)?;
+        crate::tasks::result::validate_resume(&input, crate::tasks::config::MAX_PAYLOAD_BYTES)?;
         let mut state = self.state.lock().await;
+        crate::tasks::result::validate_size(&input, state.payload_limit())?;
         if state.topic_waits.contains_key(&id) {
             return Ok(false);
         }
@@ -502,8 +533,9 @@ impl TaskStore for MemoryTaskStore {
         input: &str,
     ) -> Result<crate::tasks::PublishResult, TaskRuntimeError> {
         crate::tasks::publication::validate(topic)?;
-        crate::tasks::result::validate_resume(input)?;
+        crate::tasks::result::validate_resume(input, crate::tasks::config::MAX_PAYLOAD_BYTES)?;
         let mut state = self.state.lock().await;
+        crate::tasks::result::validate_size(input, state.payload_limit())?;
         Ok(workflow::publish(&mut state, topic, input))
     }
 
@@ -620,6 +652,7 @@ pub(super) fn commit_outcomes_state(
     now: chrono::DateTime<chrono::Utc>,
     undo: &mut Vec<TaskRecord>,
     rejected: &mut Vec<TaskId>,
+    used: &mut usize,
 ) -> Result<
     (
         Vec<TaskRecord>,
@@ -630,7 +663,7 @@ pub(super) fn commit_outcomes_state(
     TaskRuntimeError,
 > {
     let (updates, children, deliveries, waits, topics) =
-        workflow::stage_outcomes(state, commits, now, rejected)?;
+        workflow::stage_outcomes(state, commits, now, rejected, used)?;
     for (index, task) in updates {
         let current = state.tasks.get_mut(index).ok_or_else(|| {
             TaskRuntimeError::TaskExecutionError("staged task disappeared".into())
@@ -744,7 +777,7 @@ pub(super) fn fail_exhausted(
         } else {
             TaskOutcome::fail("Maximum task attempts exhausted")
         };
-        apply_outcome(task, outcome, retry, now)?;
+        apply_outcome(task, outcome, retry, now, conf.max_payload_bytes)?;
         workflow::queue_delivery(task, deliveries)?;
         task.node_id = None;
         task.updated_at = now;
@@ -934,6 +967,8 @@ pub(super) fn stage_write(
     mut write: TaskWrite,
     now: chrono::DateTime<chrono::Utc>,
     topics: &mut Vec<(TaskId, Option<Vec<u8>>)>,
+    used: &mut usize,
+    late: &mut sharing::LateGroups,
 ) -> Result<TaskReceipt, TaskRuntimeError> {
     write.record.created_at = now;
     write.record.updated_at = now;
@@ -951,7 +986,7 @@ pub(super) fn stage_write(
     }
     if key_held(state, staged, &write.record)
         && (write.record.share_role != ShareRole::Publisher
-            || !join_publisher(state, staged, &mut write.record, now, topics)?)
+            || !join_publisher(state, staged, &mut write.record, now, topics, used, late)?)
     {
         return Ok(TaskReceipt::KeyHeld);
     }
@@ -967,6 +1002,8 @@ fn join_publisher(
     record: &mut TaskRecord,
     now: chrono::DateTime<chrono::Utc>,
     topics: &mut Vec<(TaskId, Option<Vec<u8>>)>,
+    used: &mut usize,
+    late: &mut sharing::LateGroups,
 ) -> Result<bool, TaskRuntimeError> {
     let Some(key) = record_key(record) else {
         return Ok(false);
@@ -981,7 +1018,7 @@ fn join_publisher(
     let Some(owner) = owner.filter(|owner| owner.share_role == ShareRole::Publisher) else {
         return Ok(false);
     };
-    if let Some(topic) = sharing::subscribe(record, owner, now)? {
+    if let Some(topic) = sharing::subscribe(record, owner, used, late, now)? {
         topics.push((record.id, Some(topic)));
     }
     Ok(true)
@@ -1063,6 +1100,7 @@ pub(super) fn apply_outcome(
     outcome: TaskOutcome,
     retry_policy: TaskRetry,
     now: chrono::DateTime<chrono::Utc>,
+    limit: usize,
 ) -> Result<(), TaskRuntimeError> {
     let preserve_resume = matches!(outcome, TaskOutcome::Retry { .. });
     match outcome {
@@ -1071,12 +1109,12 @@ pub(super) fn apply_outcome(
             complete(task, TaskStatus::Succeeded, now)
         }
         TaskOutcome::CompleteWith { output } => {
-            match crate::tasks::result::validate_output(&output) {
+            match crate::tasks::result::validate_output(&output, limit) {
                 Ok(()) => {
                     task.last_result = Some(crate::tasks::result::success(&output));
                     complete(task, TaskStatus::Succeeded, now)
                 }
-                Err(error) => fail(task, error.to_string(), now),
+                Err(error) => fail(task, error.to_string(), now, limit),
             }
         }
         TaskOutcome::Suspend { state }
@@ -1085,8 +1123,8 @@ pub(super) fn apply_outcome(
         | TaskOutcome::All { state, .. }
         | TaskOutcome::Select { state, .. } => suspend(task, state),
         TaskOutcome::Sleep { state, delay } => sleep(task, state, delay, now)?,
-        TaskOutcome::Retry { error } => retry(task, retry_policy, error, now)?,
-        TaskOutcome::Fail { error } => fail(task, error, now),
+        TaskOutcome::Retry { error } => retry(task, retry_policy, error, now, limit)?,
+        TaskOutcome::Fail { error } => fail(task, error, now, limit),
     }
     if !preserve_resume {
         task.resume_input = None;
@@ -1134,8 +1172,9 @@ pub(super) fn retry(
     policy: TaskRetry,
     error: String,
     now: chrono::DateTime<chrono::Utc>,
+    limit: usize,
 ) -> Result<(), TaskRuntimeError> {
-    task.last_result = Some(crate::tasks::result::failure(task.id, error));
+    task.last_result = Some(crate::tasks::result::failure(task.id, error, limit));
     if policy.exhausted(task.step_attempts)? {
         complete(task, TaskStatus::Failed, now);
         return Ok(());
@@ -1145,8 +1184,13 @@ pub(super) fn retry(
     Ok(())
 }
 
-pub(super) fn fail(task: &mut TaskRecord, error: String, now: chrono::DateTime<chrono::Utc>) {
-    task.last_result = Some(crate::tasks::result::failure(task.id, error));
+pub(super) fn fail(
+    task: &mut TaskRecord,
+    error: String,
+    now: chrono::DateTime<chrono::Utc>,
+    limit: usize,
+) {
+    task.last_result = Some(crate::tasks::result::failure(task.id, error, limit));
     complete(task, TaskStatus::Failed, now);
 }
 

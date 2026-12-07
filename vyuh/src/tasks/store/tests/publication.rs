@@ -117,6 +117,7 @@ pub(super) async fn shared_contract(store: &impl TaskStore) -> Result<(), String
     store.initialize().await.map_err(error)?;
     let node = Uuid::now_v7();
     store.register_node(&node).await.map_err(error)?;
+    nested_handoff(store, node).await?;
     for (key, outcome) in [
         (
             "ok",
@@ -154,6 +155,7 @@ pub(super) async fn shared_contract(store: &impl TaskStore) -> Result<(), String
             assert_eq!(actual.attempts, 0);
         }
     }
+    late_large_cohorts(store, node).await?;
     mixed_shared_all(store, node).await?;
     same_turn_spawn(store, node).await?;
     late_shared_spawn(store, node).await?;
@@ -161,6 +163,87 @@ pub(super) async fn shared_contract(store: &impl TaskStore) -> Result<(), String
     shared_pages(store, node).await?;
     stopped_drainer(store, node, false).await?;
     stopped_drainer(store, node, true).await
+}
+
+/// A Work child's exact output survives SQL parent delivery, claim and nested Flow insertion.
+async fn nested_handoff(store: &impl TaskStore, node: Uuid) -> Result<(), String> {
+    let lane = DEFAULT_TASK_LANE;
+    let root = one(store, write(lane, 1).map_err(error)?).await?;
+    let claim = async || {
+        next_page(store, node, 1)
+            .await?
+            .pop()
+            .ok_or_else(|| "expected a runnable task".to_string())
+    };
+    let parent = claim().await?;
+    assert_eq!(parent.id, root);
+    let child = write(lane, 0).map_err(error)?;
+    let spoke = child.record.id;
+    let spec = serde_json::json!({"spec": "é\n".repeat(80_000)}).to_string();
+    assert!(spec.len() > 65_535);
+    store
+        .commit_tasks(&[output(
+            &parent,
+            lane,
+            TaskOutcome::Spawn {
+                child,
+                state: spec.clone(),
+            },
+        )?])
+        .await
+        .map_err(error)?;
+    let work = claim().await?;
+    assert_eq!(work.id, spoke);
+    store
+        .commit_tasks(&[output(
+            &work,
+            lane,
+            TaskOutcome::CompleteWith {
+                output: spec.clone(),
+            },
+        )?])
+        .await
+        .map_err(error)?;
+    let resumed = claim().await?;
+    assert_eq!(resumed.id, root);
+    assert_eq!(resumed.state.as_deref(), Some(spec.as_str()));
+    let envelope = record(store, spoke)
+        .await?
+        .last_result
+        .ok_or("missing Spoke result")?;
+    assert_eq!(resumed.resume_input.as_deref(), Some(envelope.as_str()));
+    assert_eq!(envelope, format!(r#"{{"Ok":{spec}}}"#));
+    let mut child = write(lane, 1).map_err(error)?;
+    let nested = child.record.id;
+    child.record.input = spec.clone();
+    store
+        .commit_tasks(&[output(
+            &resumed,
+            lane,
+            TaskOutcome::Spawn {
+                child,
+                state: "null".into(),
+            },
+        )?])
+        .await
+        .map_err(error)?;
+    let hub = claim().await?;
+    assert_eq!(
+        (hub.id, hub.root_id, hub.parent_id),
+        (nested, Some(root), Some(root))
+    );
+    assert_eq!(hub.input, spec);
+    store
+        .commit_tasks(&[output(&hub, lane, TaskOutcome::Complete)?])
+        .await
+        .map_err(error)?;
+    let parent = claim().await?;
+    assert_eq!(parent.id, root);
+    store
+        .commit_tasks(&[output(&parent, lane, TaskOutcome::Complete)?])
+        .await
+        .map_err(error)?;
+    Ok(())
 }
 
 /// A spawn joining an already-terminal publisher delivers without a wait or claim.
@@ -1001,7 +1084,10 @@ pub(super) async fn contract(store: &impl TaskStore) -> Result<(), String> {
     let direct = prepare(store, node, 1, TaskOutcome::Suspend { state: "8".into() }).await?;
     let id = *ids.first().ok_or("no wait id")?;
     assert!(!store.resume(id, INPUT.into()).await.map_err(error)?);
-    let too_large = format!("{{\"Ok\":\"{}\"}}", "x".repeat(32768));
+    let too_large = format!(
+        "{{\"Ok\":\"{}\"}}",
+        "x".repeat(crate::tasks::config::DEFAULT_PAYLOAD_BYTES)
+    );
     assert!(matches!(
         store.publish("Topic", &too_large).await,
         Err(TaskRuntimeError::ResultTooLarge { .. })
@@ -1009,6 +1095,23 @@ pub(super) async fn contract(store: &impl TaskStore) -> Result<(), String> {
     assert_eq!(
         store.publish("Topic ", INPUT).await.map_err(error)?.resumed,
         0
+    );
+    prepare(store, node, 5, wait_outcome("large")).await?;
+    let large = format!(r#"{{"Ok":"{}"}}"#, "x".repeat((1 << 20) - 9));
+    assert_eq!(large.len(), 1 << 20);
+    assert_eq!(
+        store.publish("large", &large).await.map_err(error)?,
+        PublishResult {
+            resumed: 4,
+            more: true
+        }
+    );
+    assert_eq!(
+        store.publish("large", &large).await.map_err(error)?,
+        PublishResult {
+            resumed: 1,
+            more: false
+        }
     );
     check_over_cap(store, &ids).await?;
     check_delivery(
@@ -1124,4 +1227,75 @@ async fn check_delivery(
 async fn memory_publication() -> Result<(), String> {
     let store = super::MemoryTaskStore::new(1024, configuration().map_err(error)?);
     contract(&store).await
+}
+
+/** Overlapping late cohorts use private drainers; every published result remains byte-identical. */
+async fn late_large_cohorts(store: &impl TaskStore, node: Uuid) -> Result<(), String> {
+    let key = "late-large";
+    let winner = one(store, shared(key)?).await?;
+    let task = next_page(store, node, 1)
+        .await?
+        .pop()
+        .ok_or("missing publisher")?;
+    assert_eq!(task.id, winner);
+    let output_json = format!(r#""{}""#, "x".repeat((1 << 20) - 9));
+    store
+        .commit_tasks(&[output(
+            &task,
+            DEFAULT_TASK_LANE,
+            TaskOutcome::CompleteWith {
+                output: output_json,
+            },
+        )?])
+        .await
+        .map_err(error)?;
+    let expected = record(store, winner)
+        .await?
+        .last_result
+        .ok_or("missing result")?;
+    assert_eq!(expected.len(), 1 << 20);
+    let mut ids = Vec::new();
+    for cohort in 0..2 {
+        let writes = (0..5).map(|_| shared(key)).collect::<Result<Vec<_>, _>>()?;
+        let receipts = if cohort == 0 {
+            store.store_tasks(writes).await.map_err(error)?
+        } else {
+            let (receipts, admitted) = store
+                .store_admitted(writes, &node, 5)
+                .await
+                .map_err(error)?;
+            assert!(admitted.is_empty());
+            receipts
+        };
+        let mut done = 0;
+        for receipt in receipts {
+            let id = receipt.queued_id().map_err(error)?;
+            done += usize::from(record(store, id).await?.status == TaskStatus::Succeeded);
+            ids.push(id);
+        }
+        assert_eq!(done, 2);
+    }
+    for _ in 0..4 {
+        let drain = next_page(store, node, 1)
+            .await?
+            .pop()
+            .ok_or("missing late drainer")?;
+        assert_eq!(drain.share_role, crate::tasks::models::ShareRole::Drainer);
+        let commit = output(&drain, DEFAULT_TASK_LANE, TaskOutcome::Complete)?;
+        store
+            .commit_tasks(std::slice::from_ref(&commit))
+            .await
+            .map_err(error)?;
+        assert_eq!(
+            store.commit_tasks(&[commit]).await.map_err(error)?.rejected,
+            vec![drain.id]
+        );
+    }
+    for id in ids {
+        let row = record(store, id).await?;
+        assert_eq!(row.status, TaskStatus::Succeeded);
+        assert_eq!(row.last_result.as_deref(), Some(expected.as_str()));
+        assert_eq!(row.attempts, 0);
+    }
+    Ok(())
 }

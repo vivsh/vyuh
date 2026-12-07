@@ -158,6 +158,7 @@ impl TaskRegistry {
     /// Builds immutable store configuration before producers or workers use it.
     pub(crate) fn store_conf(&self) -> Result<super::TaskStoreConf, TaskRuntimeError> {
         Ok(super::TaskStoreConf {
+            max_payload_bytes: self.config.payload_limit(),
             max_all_children: self.config.all_limit(),
             handlers: self
                 .tasks

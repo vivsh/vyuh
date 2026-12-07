@@ -449,6 +449,7 @@ pub(super) async fn wake(
     now: chrono::DateTime<chrono::Utc>,
     batch: usize,
     lanes: &mut std::collections::HashSet<String>,
+    limit: usize,
 ) -> Result<(), TaskRuntimeError> {
     let groups = memberships(tx, parents.iter().map(|(id, _)| *id).collect()).await?;
     let mut winners = Vec::new();
@@ -463,7 +464,7 @@ pub(super) async fn wake(
             .iter()
             .map(|(id, _, value)| (*id, value.as_str()))
             .collect();
-        let Some(value) = super::super::select::offer(parent, &mut group, |child| {
+        let Some(value) = super::super::select::offer(parent, &mut group, limit, |child| {
             outcomes
                 .get(&child)
                 .map(|v| (crate::tasks::TaskStatus::Succeeded, Some(*v)))
@@ -496,6 +497,26 @@ pub(super) async fn wake(
             batch,
         )
         .await?;
+        #[cfg(feature = "mysql")]
+        if winners.iter().any(|r| {
+            r.resume_input.len() > u16::MAX as usize || r.waiting_children.len() > u16::MAX as usize
+        }) {
+            super::queries::wide_update(
+                tx,
+                &winners,
+                &[
+                    "waiting_children",
+                    "resume_input",
+                    "status",
+                    "ready_at",
+                    "updated_at",
+                ],
+                batch,
+                |r| r.resume_input.len() + r.waiting_children.len(),
+            )
+            .await?;
+            return Ok(());
+        }
         #[cfg(not(feature = "postgres"))]
         {
             use crate::db::Model as _;

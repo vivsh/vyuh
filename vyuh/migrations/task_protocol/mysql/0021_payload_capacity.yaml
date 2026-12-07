@@ -1,0 +1,20 @@
+# Offline only: widening TEXT columns can take a metadata lock and rebuild the table.
+dependencies: [0020_task_share_role]
+atomic: false
+operations:
+  - type: alter_column
+    table_name: vyuh_tasks
+    old: {name: input, type: text, nullable: false}
+    new: {name: input, type: longtext, nullable: false}
+  - type: alter_column
+    table_name: vyuh_tasks
+    old: {name: state, type: text, nullable: true}
+    new: {name: state, type: longtext, nullable: true}
+  - type: alter_column
+    table_name: vyuh_tasks
+    old: {name: resume_input, type: text, nullable: true}
+    new: {name: resume_input, type: longtext, nullable: true}
+  - type: alter_column
+    table_name: vyuh_tasks
+    old: {name: last_result, type: text, nullable: true}
+    new: {name: last_result, type: longtext, nullable: true}

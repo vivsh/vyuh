@@ -34,16 +34,14 @@ pub(super) fn fanout_bytes(outcome: &crate::tasks::TaskOutcome) -> usize {
             .saturating_add(DIAGNOSTIC_BYTES),
         _ => DIAGNOSTIC_BYTES,
     };
-    (PAGE_SIZE * bytes.min(crate::tasks::result::RESULT_LIMIT)).min(FLUSH_FANOUT_BYTES)
+    (PAGE_SIZE.saturating_mul(bytes)).min(FLUSH_FANOUT_BYTES)
 }
 
 /// Only opted-in page producers reserve additional flush capacity.
 pub(crate) fn estimate(role: ShareRole, outcome: &crate::tasks::TaskOutcome) -> Option<usize> {
     match role {
         ShareRole::Publisher => Some(fanout_bytes(outcome)),
-        ShareRole::Drainer => {
-            Some(page_size(crate::tasks::result::RESULT_LIMIT) * crate::tasks::result::RESULT_LIMIT)
-        }
+        ShareRole::Drainer => Some(FLUSH_FANOUT_BYTES),
         _ => None,
     }
 }
@@ -57,7 +55,7 @@ pub(super) fn topic(id: TaskId) -> Vec<u8> {
 }
 
 pub(crate) fn page_size(bytes: usize) -> usize {
-    PAGE_SIZE.min(FLUSH_FANOUT_BYTES / bytes.clamp(1, crate::tasks::result::RESULT_LIMIT))
+    (FLUSH_FANOUT_BYTES / bytes.max(1)).clamp(1, PAGE_SIZE)
 }
 
 /// Creates the sole continuation for this publisher generation, without inheriting lineage or ownership.
@@ -90,10 +88,64 @@ pub(crate) fn drainer(publisher: TaskId, lane: String, now: DateTime<Utc>) -> Ta
     }
 }
 
-/// Creates a suspended subscriber, or a terminal one when the result already exists.
+/// Operation-local grouping of late waits. Each overflow group uses its own drainer's UUID
+/// as its topic, so concurrent submissions cannot strand waits behind a finished drainer.
+#[derive(Default)]
+pub(super) struct LateGroups(std::collections::HashMap<TaskId, TaskRecord>);
+
+impl LateGroups {
+    pub(super) fn drainers(
+        self,
+        topics: impl Iterator<Item = impl AsRef<[u8]>>,
+    ) -> Vec<TaskRecord> {
+        if self.0.is_empty() {
+            return Vec::new();
+        }
+        let live: std::collections::HashSet<_> = topics
+            .filter_map(|key| {
+                let key = key.as_ref();
+                (key.first() == Some(&0))
+                    .then(|| uuid::Uuid::from_slice(key.get(1..)?).ok())
+                    .flatten()
+            })
+            .collect();
+        self.0
+            .into_values()
+            .filter(|d| live.contains(&d.id.into_uuid()))
+            .collect()
+    }
+}
+
+/// Old drainers store the publisher UUID. A late cohort stores [publisher] and
+/// consumes its own private UUID topic instead of competing for the original one.
+pub(super) fn source(input: &str, drainer: TaskId) -> Result<(TaskId, TaskId), TaskRuntimeError> {
+    if input.starts_with('[') {
+        let [publisher] = serde_json::from_str::<[TaskId; 1]>(input)?;
+        Ok((publisher, drainer))
+    } else {
+        let publisher = serde_json::from_str(input)?;
+        Ok((publisher, publisher))
+    }
+}
+
+/// Counts only logical subscriber copies; one oversized message can progress alone.
+pub(super) fn take_page(used: &mut usize, bytes: usize, count: usize) -> usize {
+    let n = if *used == 0 {
+        page_size(bytes)
+    } else {
+        PAGE_SIZE.min(FLUSH_FANOUT_BYTES.saturating_sub(*used) / bytes.max(1))
+    }
+    .min(count);
+    *used = used.saturating_add(n.saturating_mul(bytes));
+    n
+}
+
+/// Copies the retained result within budget or records a durable private wait.
 pub(super) fn subscribe(
     record: &mut TaskRecord,
     owner: &TaskRecord,
+    used: &mut usize,
+    late: &mut LateGroups,
     now: DateTime<Utc>,
 ) -> Result<Option<Vec<u8>>, TaskRuntimeError> {
     record.share_role = ShareRole::Subscriber;
@@ -101,6 +153,15 @@ pub(super) fn subscribe(
     if let Some(result) =
         super::transitions::terminal_result(owner.status, owner.last_result.as_deref())?
     {
+        if take_page(used, result.len(), 1) == 0 {
+            let drainer = late.0.entry(owner.id).or_insert_with(|| {
+                let mut d = drainer(owner.id, owner.lane.clone(), now);
+                d.input = format!("[{}]", d.input);
+                d
+            });
+            record.status = TaskStatus::Suspended;
+            return Ok(Some(topic(drainer.id)));
+        }
         complete(record, owner.status, result, now);
         Ok(None)
     } else {
