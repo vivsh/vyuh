@@ -112,6 +112,55 @@ impl DbTaskStore {
 }
 
 impl TaskStore for DbTaskStore {
+    async fn root_flow(&self, id: TaskId) -> Result<Option<bool>, TaskRuntimeError> {
+        use db::DbSession as _;
+        let slot = super::commit::parameter(1);
+        let sql = format!("SELECT kind, parent_id, root_id FROM vyuh_tasks WHERE id = {slot}");
+        let row: Option<(i16, Option<uuid::Uuid>, Option<uuid::Uuid>)> = self
+            .pool
+            .clone()
+            .fetch_optional(db::Statement::raw(&sql).bind(id.into_uuid()))
+            .await?;
+        Ok(row.map(|(kind, parent, root)| {
+            kind == crate::tasks::TaskKind::Flow.as_i16() && parent.is_none() && root.is_none()
+        }))
+    }
+
+    async fn active_descendants(
+        &self,
+        root: TaskId,
+        limit: usize,
+    ) -> Result<Vec<TaskId>, TaskRuntimeError> {
+        use db::DbSession as _;
+        let (id, cap) = (super::commit::parameter(1), super::commit::parameter(2));
+        let sql = format!(
+            "SELECT id FROM vyuh_tasks WHERE root_id = {id} AND status IN (0,1,2) ORDER BY id LIMIT {cap}"
+        );
+        let rows: Vec<(uuid::Uuid,)> = self
+            .pool
+            .clone()
+            .fetch_all(db::Statement::raw(&sql).bind(root.into_uuid()).bind(
+                i64::try_from(limit).map_err(|_| {
+                    TaskRuntimeError::InvalidOptions("invalid cancellation page size".into())
+                })?,
+            ))
+            .await?;
+        Ok(rows.into_iter().map(|(id,)| TaskId::new(id)).collect())
+    }
+
+    async fn cancellation(&self, id: TaskId) -> Result<bool, TaskRuntimeError> {
+        use db::DbSession as _;
+        let slot = super::commit::parameter(1);
+        let sql = format!("SELECT cancelled FROM vyuh_tasks WHERE id = {slot}");
+        let row: Option<(bool,)> = self
+            .pool
+            .clone()
+            .fetch_optional(db::Statement::raw(&sql).bind(id.into_uuid()))
+            .await?;
+        row.map(|(cancelled,)| cancelled)
+            .ok_or_else(|| TaskRuntimeError::TaskNotFound(id.to_string()))
+    }
+
     #[cfg(feature = "sqlite")]
     fn retryable_conflict(&self, error: &db::DbError) -> bool {
         // SQLITE_BUSY_SNAPSHOT requires a fresh transaction; waiting on the old one cannot help.

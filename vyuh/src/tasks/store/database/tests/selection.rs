@@ -315,6 +315,55 @@ async fn rollback_after_parent_reservation() -> Result<(), String> {
     db.teardown().await.map_err(err)
 }
 
+/// A re-armed select retains its child identity; a later tree sweep closes both the
+/// original child and the new branch without creating the proposed replacement.
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "sqlite"),
+    ignore = "requires an isolated dbharness admin URL"
+)]
+async fn cancel_tree_retained_select() -> Result<(), String> {
+    let (db, site, _) = fixture().await?;
+    let mut config = conf();
+    config
+        .idempotency
+        .push(crate::tasks::store::TaskIdempotencyConf {
+            handler: "flow".into(),
+            revision: "1".into(),
+        });
+    let store = DbTaskStore::new(
+        db.pool().as_sqlx().clone(),
+        256,
+        Duration::from_secs(300),
+        config,
+    );
+    let node = uuid::Uuid::now_v7();
+    store.initialize().await.map_err(err)?;
+    store.register_node(&node).await.map_err(err)?;
+    let (parent, retained) = open_pair(&store, node, false).await?;
+    let (again, new) = (keyed_flow(), child("new-branch"));
+    let (unused, added) = (again.record.id, new.record.id);
+    let outcome = TaskOutcome::Select {
+        state: "1".into(),
+        children: vec![again, new],
+    };
+    store
+        .commit_tasks(&[decision(&parent, outcome)?])
+        .await
+        .map_err(err)?;
+    assert!(store.get_task(unused).await.map_err(err)?.is_none());
+    assert!(store.get_task(added).await.map_err(err)?.is_some());
+    super::super::submit::tx_tests::workflow_tasks(&store)?
+        .cancel_tree(parent.id)
+        .await
+        .map_err(err)?;
+    for id in [parent.id, retained.id, added] {
+        assert!(store.cancellation(id).await.map_err(err)?);
+    }
+    site.shutdown_and_wait().await;
+    db.teardown().await.map_err(err)
+}
+
 /// Leaves an active Flow parent with one offered child and an unfinished keyed Flow sibling.
 async fn open_pair(
     s: &DbTaskStore,

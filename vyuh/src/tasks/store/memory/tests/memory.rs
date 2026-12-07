@@ -1,5 +1,80 @@
 use super::*;
 
+/// A fresh caller can finish a partially cancelled tree, even when the root previously
+/// succeeded. No ordinary Work outside its lineage is included.
+#[cfg(not(any(feature = "postgres", feature = "mysql", feature = "sqlite")))]
+#[tokio::test]
+async fn cancel_tree_resumes() -> Result<(), String> {
+    let site = crate::Site::build(
+        crate::SiteConf::default()
+            .log_init(false)
+            .tasks(crate::tasks::TaskConf::default().commit_batch_size(2)),
+        crate::bundles::bundle([]),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let store = site.task_store();
+    let root = TaskRecord {
+        status: TaskStatus::Succeeded,
+        ..flow_record()
+    };
+    let nested = TaskRecord {
+        parent_id: Some(root.id),
+        root_id: Some(root.id),
+        kind: TaskKind::Flow,
+        ..flow_record()
+    };
+    let unrelated = record();
+    let mut children = Vec::new();
+    {
+        let mut state = store.state.lock().await;
+        state
+            .tasks
+            .extend([root.clone(), nested.clone(), unrelated.clone()]);
+        for status in [
+            TaskStatus::Pending,
+            TaskStatus::Running,
+            TaskStatus::Suspended,
+        ] {
+            let r = TaskRecord {
+                status,
+                parent_id: Some(nested.id),
+                root_id: Some(root.id),
+                ..record()
+            };
+            children.push(r.id);
+            state.tasks.push(r);
+        }
+    }
+    let tasks = site.tasks();
+    assert!(tasks.cancel_tree(nested.id).await.is_err());
+    tasks.cancel(nested.id).await.map_err(|e| e.to_string())?;
+    tasks
+        .cancel_tree(root.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    for id in children {
+        assert!(store.cancellation(id).await.map_err(|e| e.to_string())?);
+    }
+    assert!(
+        !store
+            .cancellation(root.id)
+            .await
+            .map_err(|e| e.to_string())?
+    );
+    assert!(
+        !store
+            .cancellation(unrelated.id)
+            .await
+            .map_err(|e| e.to_string())?
+    );
+    assert!(matches!(
+        store.cancellation(TaskId::new(uuid::Uuid::now_v7())).await,
+        Err(TaskRuntimeError::TaskNotFound(_))
+    ));
+    Ok(())
+}
+
 /// Positive retention is a minimum: submission cannot release a due hold.
 #[tokio::test]
 async fn due_key_requires_sweep() -> Result<(), String> {

@@ -1,6 +1,8 @@
 use super::super::submit::tx_tests::fixture;
 use super::*;
-use crate::tasks::{DEFAULT_TASK_LANE, TaskInfo, TaskKind, Tasks, submission::build_record};
+use crate::tasks::{
+    DEFAULT_TASK_LANE, TaskInfo, TaskKind, TaskStore as _, Tasks, submission::build_record,
+};
 
 /// Child cancellation and parent delivery are invisible outside the transaction until commit.
 #[tokio::test]
@@ -15,7 +17,23 @@ async fn commits_child_and_parent() -> Result<(), String> {
     let mut tx = database.pool().begin().await.map_err(error)?;
     tasks.cancel_tx(&mut tx, child).await.map_err(error)?;
     assert_waiting(&tasks, parent, child).await?;
+    assert!(
+        !runtime
+            .site()
+            .task_store()
+            .cancellation(child)
+            .await
+            .map_err(error)?
+    );
     tx.commit().await.map_err(error)?;
+    assert!(
+        runtime
+            .site()
+            .task_store()
+            .cancellation(child)
+            .await
+            .map_err(error)?
+    );
 
     let child_info = info(&tasks, child).await?;
     let parent_info = info(&tasks, parent).await?;
@@ -74,6 +92,14 @@ async fn rolls_back_child_and_parent() -> Result<(), String> {
     assert!(parent_row.resume_input.is_some());
     tx.rollback().await.map_err(error)?;
     assert_waiting(&tasks, parent, child).await?;
+    assert!(
+        !runtime
+            .site()
+            .task_store()
+            .cancellation(child)
+            .await
+            .map_err(error)?
+    );
     runtime.shutdown_and_wait().await;
     database.teardown().await.map_err(error)
 }

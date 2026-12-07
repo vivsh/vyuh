@@ -1044,8 +1044,22 @@ A cancelled single child delivers its failure to its suspended `spawn` parent
 atomically; the parent continues through committed input delivery or a later claim. Within `all`, cancellation
 counts as one terminal child, but the parent still waits for every other member
 before receiving the ordered results.
-Cancelling a parent does not cancel its children, and their later results cannot
+Using `cancel(id)` on a parent does not cancel its children, and their later results cannot
 revive it. Normal terminal cleanup applies to the cancelled task.
+
+Use `site.tasks().cancel_tree(root_id).await?` to cancel a top-level Flow and
+its active descendants, including nested Flows. A missing ID is a no-op; a
+Work or nested Flow ID is rejected. Each batch commits independently. A
+successful call found no active descendants on its final scan. If interrupted
+or a database error occurs, call it again with the same ID, even if the root
+is terminal. There is no background worker. This does not cancel independent
+submissions, change already-terminal results, or undo external effects.
+
+For long-running single Work, request `Cancellation` next to `Data<T>` and
+call `cancellation.is_cancelled().await?` between expensive operations.
+Extraction is free of I/O; **each call** reads the task's committed flag. A
+false result is not a guarantee against cancellation immediately afterward.
+Flow and batch Work do not expose this extractor.
 
 After acknowledgement, the submitting dispatcher sends a best-effort local
 notification. A runner removes matching items still in its lane queues without

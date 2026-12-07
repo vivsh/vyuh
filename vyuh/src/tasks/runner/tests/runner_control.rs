@@ -37,6 +37,49 @@ async fn request_is_idempotent() -> Result<(), TestError> {
     Ok(())
 }
 
+/// Loss of the first descendant batch acknowledgement leaves durable partial progress.
+/// Retrying from the terminal root drains the rest without reapplying earlier results.
+#[tokio::test]
+async fn ambiguous_cancel_tree_batch() -> Result<(), TestError> {
+    use crate::tasks::{DEFAULT_TASK_LANE, TaskKind, TaskWrite, submission::build_record};
+    let (_, client, probe) = connected()?;
+    let make = |kind| {
+        build_record(
+            "heartbeat-job",
+            "null".into(),
+            None,
+            None,
+            DEFAULT_TASK_LANE,
+            kind,
+        )
+    };
+    let root = make(TaskKind::Flow)?;
+    let id = root.id;
+    let mut writes = vec![TaskWrite {
+        record: root,
+        initial_delay: None,
+    }];
+    for _ in 0..40 {
+        let mut row = make(TaskKind::Work)?;
+        row.root_id = Some(id);
+        row.parent_id = Some(id);
+        writes.push(TaskWrite {
+            record: row,
+            initial_delay: None,
+        });
+    }
+    client.store.store_tasks(writes).await?;
+    probe.failure.store(19, Ordering::SeqCst);
+    assert!(client.cancel_tree(id).await.is_err());
+    assert!(client.store.cancellation(id).await?);
+    let left = client.store.active_descendants(id, 40).await?;
+    assert!(!left.is_empty() && left.len() < 40);
+    probe.failure.store(0, Ordering::SeqCst);
+    client.cancel_tree(id).await?;
+    assert!(client.store.active_descendants(id, 40).await?.is_empty());
+    Ok(())
+}
+
 /// A failed durable request cannot remove queued work or emit a cancellation notification.
 #[tokio::test]
 async fn failed_request_does_not_notify() -> Result<(), TestError> {

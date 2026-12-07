@@ -6,6 +6,14 @@ use chrono::{DateTime, Utc};
 pub(crate) const PAGE_SIZE: usize = 32;
 pub(crate) const DRAIN_NAME: &str = "vyuh.shared-drain";
 pub(crate) const PUBLISH_WEIGHT: usize = 1 + 2 * PAGE_SIZE;
+
+/// Maximum number of full publisher fan-outs accepted by one commit transaction.
+pub(crate) fn publisher_limit(batch: usize, max_children: usize) -> usize {
+    batch
+        .max(max_children.saturating_add(1))
+        .max(PUBLISH_WEIGHT)
+        / PUBLISH_WEIGHT
+}
 // Keep the transaction budget independent of the page-size policy.
 pub(crate) const FLUSH_FANOUT_BYTES: usize = 2 * 1024 * 1024;
 

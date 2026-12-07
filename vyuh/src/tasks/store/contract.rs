@@ -536,6 +536,25 @@ pub(crate) trait TaskStore {
         filter: TaskFilter,
     ) -> impl Future<Output = Result<crate::routes::Page<TaskRecord>, TaskRuntimeError>> + Send + '_;
 
+    /// Distinguishes an absent task from an existing top-level Flow or an invalid target.
+    fn root_flow(
+        &self,
+        id: TaskId,
+    ) -> impl Future<Output = Result<Option<bool>, TaskRuntimeError>> + Send + '_;
+
+    /// Reads one fresh, ID-ordered page of active workflow descendants.
+    fn active_descendants(
+        &self,
+        root: TaskId,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<TaskId>, TaskRuntimeError>> + Send + '_;
+
+    /// Reads the durable cancellation flag only. A missing task is an error.
+    fn cancellation(
+        &self,
+        id: TaskId,
+    ) -> impl Future<Output = Result<bool, TaskRuntimeError>> + Send + '_;
+
     /// Reads one persisted task by identifier.
     fn get_task(
         &self,
@@ -544,6 +563,22 @@ pub(crate) trait TaskStore {
 }
 
 impl<T: TaskStore + Send + Sync + ?Sized> TaskStore for Arc<T> {
+    async fn root_flow(&self, id: TaskId) -> Result<Option<bool>, TaskRuntimeError> {
+        (**self).root_flow(id).await
+    }
+
+    async fn active_descendants(
+        &self,
+        root: TaskId,
+        limit: usize,
+    ) -> Result<Vec<TaskId>, TaskRuntimeError> {
+        (**self).active_descendants(root, limit).await
+    }
+
+    async fn cancellation(&self, id: TaskId) -> Result<bool, TaskRuntimeError> {
+        (**self).cancellation(id).await
+    }
+
     #[cfg(any(feature = "mysql", feature = "sqlite"))]
     fn retryable_conflict(&self, error: &crate::db::DbError) -> bool {
         (**self).retryable_conflict(error)

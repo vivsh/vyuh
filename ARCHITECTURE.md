@@ -126,6 +126,14 @@ and clears ownership immediately. Missing/terminal targets are no-ops. Duplicate
 IDs within one low-level batch are rejected before mutation. Requests borrow the
 existing immutable buffer; no receipt or parallel task state is introduced.
 
+`cancel_tree` is a caller-driven client operation, not a runner or a new kind of
+commit. It cancels the root Flow, reads fresh bounded pages of active IDs by
+root lineage, and submits ordinary cancellation batches sized for the existing
+publisher budget. No lock spans pages. A committed child is visible on a later
+scan; a cancelled Flow cannot commit new children. A single Work invocation may
+explicitly read its committed cancellation flag through the `Cancellation`
+extractor. Neither operation adds automatic reads to dispatch or persistence.
+
 Cancellation now holds the existing commit transaction's task/parent row locks
 until commit or rollback, including idempotency bookkeeping where applicable.
 PostgreSQL/MySQL use the existing FOR UPDATE reads; SQLite uses its transaction

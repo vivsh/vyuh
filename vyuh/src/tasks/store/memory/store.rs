@@ -107,6 +107,46 @@ impl MemoryTaskStore {
 }
 
 impl TaskStore for MemoryTaskStore {
+    async fn root_flow(&self, id: TaskId) -> Result<Option<bool>, TaskRuntimeError> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.kind == TaskKind::Flow && t.root_id.is_none() && t.parent_id.is_none()))
+    }
+
+    async fn active_descendants(
+        &self,
+        root: TaskId,
+        limit: usize,
+    ) -> Result<Vec<TaskId>, TaskRuntimeError> {
+        let state = self.state.lock().await;
+        let mut page = std::collections::BinaryHeap::new();
+        for task in &state.tasks {
+            if task.root_id == Some(root) && is_active(task.status) {
+                page.push(task.id);
+                if page.len() > limit {
+                    page.pop();
+                }
+            }
+        }
+        Ok(page.into_sorted_vec())
+    }
+
+    async fn cancellation(&self, id: TaskId) -> Result<bool, TaskRuntimeError> {
+        self.state
+            .lock()
+            .await
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.cancelled)
+            .ok_or_else(|| TaskRuntimeError::TaskNotFound(id.to_string()))
+    }
+
     async fn register_node(&self, node: &uuid::Uuid) -> Result<(), TaskRuntimeError> {
         let mut state = self.state.lock().await;
         let now = chrono::Utc::now();

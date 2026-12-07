@@ -100,6 +100,14 @@ impl Tasks {
         self.client.cancel(id).await
     }
 
+    /// Cancels a top-level Flow and its active descendants in bounded, independent commits.
+    /// Missing roots are no-ops; Work and nested Flow IDs are rejected without mutation.
+    /// Only returns success once no live descendants remain. Already-running external effects
+    /// are not interrupted. On error or interruption repeat the call, even for a terminal root.
+    pub async fn cancel_tree(&self, root_id: TaskId) -> Result<(), TaskRuntimeError> {
+        self.client.cancel_tree(root_id).await
+    }
+
     /// Stages terminal cancellation, including parent delivery, in the caller's transaction.
     ///
     /// The transaction must target this site's task database and schema. Missing or
@@ -322,20 +330,62 @@ impl Tasks {
 }
 
 impl<S: TaskStore + Send + Sync + 'static> TaskClient<S> {
+    /// Discovers afresh after every page: a child created during cancellation can sort
+    /// before every previously seen ID. There is deliberately no retained scan cursor.
+    pub(super) async fn cancel_tree(&self, root: TaskId) -> Result<(), TaskRuntimeError> {
+        match self.store.root_flow(root).await? {
+            None => return Ok(()),
+            Some(false) => {
+                return Err(TaskRuntimeError::InvalidOptions(
+                    "cancel_tree requires a top-level Flow".into(),
+                ));
+            }
+            Some(true) => self.cancel(root).await?,
+        }
+        let config = &self.registry.config;
+        let page_size = config.commit_batch_size_value();
+        let chunk_size =
+            super::store::sharing::publisher_limit(page_size, config.all_limit()).min(page_size);
+        loop {
+            let page = self.store.active_descendants(root, page_size).await?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            for ids in page.chunks(chunk_size) {
+                let commits: Vec<_> = ids
+                    .iter()
+                    .map(|&task_id| super::TaskCommit::Cancel { task_id })
+                    .collect();
+                self.commit_cancellations(&commits).await?;
+                for &id in ids {
+                    self.notify(RunnerEvent::Cancel(id));
+                }
+            }
+        }
+    }
+
     /// Commits terminal cancellation before notifying local queues; never interrupts a handler.
     /// Missing, terminal and repeated requests succeed as no-ops. Store errors propagate.
     /// A commit acknowledgement error may follow persistence; retrying is idempotent.
     pub async fn cancel(&self, id: TaskId) -> Result<(), TaskRuntimeError> {
         let commits = [super::TaskCommit::Cancel { task_id: id }];
+        self.commit_cancellations(&commits).await?;
+        self.notify(RunnerEvent::Cancel(id));
+        Ok(())
+    }
+
+    async fn commit_cancellations(
+        &self,
+        commits: &[super::TaskCommit],
+    ) -> Result<(), TaskRuntimeError> {
         self.store
-            .commit_tasks(&commits)
+            .commit_tasks(commits)
             .await
+            .map(|_| ())
             .map_err(|failure| match failure {
                 super::store::StoreFailure::BeforeCommit(error)
                 | super::store::StoreFailure::CommitUnknown { error, .. } => error,
-            })?;
-        self.notify(RunnerEvent::Cancel(id));
-        Ok(())
+            })
     }
 
     /// No subscriber is normal for producer-only sites; the committed store write is authoritative.

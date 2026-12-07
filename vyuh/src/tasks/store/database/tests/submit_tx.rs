@@ -31,6 +31,21 @@ fn job(key: u32) -> Job {
     Job { key, value: key }
 }
 
+/// Uses the workflow fixture's own durable handler and idempotency policies for cancellation.
+pub(in crate::tasks::store::database) fn workflow_tasks(
+    store: &DbTaskStore,
+) -> Result<Tasks, String> {
+    let config = TaskConf::default()
+        .commit_batch_size(store.commit_batch_size)
+        .max_all_children(store.runtime_conf.max_all_children);
+    let registry = crate::tasks::TaskRegistry::new()
+        .finalize(config)
+        .map_err(error)?;
+    Ok(Tasks::new(
+        Arc::new(registry).client(Arc::new(store.clone()), vec![]),
+    ))
+}
+
 /// Builds the task store for the same handler registrations as the transaction fixture.
 #[cfg(any(feature = "postgres", feature = "sqlite"))]
 pub(in crate::tasks::store::database) fn store(

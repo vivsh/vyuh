@@ -42,9 +42,10 @@ pub use crate::routes::{
 // ── Tasks ───────────────────────────────────────────────────────────────────
 
 pub use crate::tasks::{
-    Batch, Continuation, DEFAULT_TASK_LANE, Flow, FlowAllIn, FlowAllOut, FlowConf, FlowError,
-    FlowState, IdempotencyKey, IntoFlow, PublishResult, StepAttempt, TaskFailure, TaskId, TaskKind,
-    TaskLane, TaskMode, TaskOptions, TaskReceipt, TaskRuntimeError, WorkError, WorkState,
+    Batch, Cancellation, Continuation, DEFAULT_TASK_LANE, Flow, FlowAllIn, FlowAllOut, FlowConf,
+    FlowError, FlowState, IdempotencyKey, IntoFlow, PublishResult, StepAttempt, TaskFailure,
+    TaskId, TaskKind, TaskLane, TaskMode, TaskOptions, TaskReceipt, TaskRuntimeError, WorkError,
+    WorkState,
 };
 
 // ── Services ─────────────────────────────────────────────────────────────────

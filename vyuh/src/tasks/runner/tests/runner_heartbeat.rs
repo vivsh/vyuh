@@ -351,12 +351,13 @@ impl TaskStore for Store {
         &self,
         commits: &[TaskCommit],
     ) -> Result<CommitResult, StoreFailure<CommitResult>> {
-        self.probe.flushes.fetch_add(1, Ordering::SeqCst);
+        let prior = self.probe.flushes.fetch_add(1, Ordering::SeqCst);
         if self.probe.failure.load(Ordering::SeqCst) == 18 {
             return Err(failure().into());
         }
         let result = self.memory.commit_tasks(commits).await?;
-        if self.probe.failure.load(Ordering::SeqCst) == 13 {
+        let fault = self.probe.failure.load(Ordering::SeqCst);
+        if fault == 13 || (fault == 19 && prior == 1) {
             return Err(StoreFailure::CommitUnknown {
                 error: db_failure(),
                 prepared: result,
@@ -402,6 +403,9 @@ impl TaskStore for Store {
     forward!(resume(id: TaskId, input: String) -> bool);
     forward!(list_tasks(filter: TaskFilter) -> crate::routes::Page<TaskRecord>);
     forward!(get_task(id: TaskId) -> Option<TaskRecord>);
+    forward!(root_flow(id: TaskId) -> Option<bool>);
+    forward!(active_descendants(root: TaskId, limit: usize) -> Vec<TaskId>);
+    forward!(cancellation(id: TaskId) -> bool);
 }
 
 fn failure() -> TaskRuntimeError {

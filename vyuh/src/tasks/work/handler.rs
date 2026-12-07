@@ -3,6 +3,50 @@ use crate::tasks::TaskRecord;
 use crate::{Site, callables};
 use std::sync::Arc;
 
+/// A single Work handler's read-only view of its durable cancellation flag.
+/// Extraction performs no I/O; use explicit checks between expensive operations.
+///
+/// A batch has no single durable task ID:
+/// ```compile_fail,E0277
+/// use vyuh::{callables::FromContextParts, tasks::{Cancellation, BatchWorkContext}};
+/// fn batch<T: FromContextParts<BatchWorkContext>>() {}
+/// batch::<Cancellation>();
+/// ```
+/// A synchronous Flow cannot read from the task store:
+/// ```compile_fail,E0277
+/// use vyuh::{callables::FromContextParts, tasks::{Cancellation, FlowContext}};
+/// fn flow<T: FromContextParts<FlowContext>>() {}
+/// flow::<Cancellation>();
+/// ```
+pub struct Cancellation {
+    task_id: crate::tasks::TaskId,
+    store: Arc<crate::tasks::ConfiguredTaskStore>,
+}
+
+impl Cancellation {
+    /// Reads the committed cancellation flag, or errors on a missing task or store failure.
+    /// A false result cannot prevent cancellation immediately after the read.
+    pub async fn is_cancelled(&self) -> Result<bool, crate::tasks::TaskRuntimeError> {
+        use crate::tasks::TaskStore as _;
+        self.store.cancellation(self.task_id).await
+    }
+}
+
+impl callables::FromContextParts<WorkContext> for Cancellation {
+    fn from_context_parts(context: &WorkContext) -> Result<Self, callables::CallError> {
+        Ok(Self {
+            task_id: context.record.id(),
+            store: Arc::clone(context.site.task_store()),
+        })
+    }
+}
+
+impl callables::IntoArgPart for Cancellation {
+    fn into_arg_part() -> callables::ArgPart {
+        callables::ArgPart::Ignore
+    }
+}
+
 /// Value-only batch context; exposes services and invocation identity, not continuations.
 #[derive(Clone)]
 #[doc(hidden)]

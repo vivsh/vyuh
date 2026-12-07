@@ -354,8 +354,7 @@ fn verify_publisher_budget(
     batch: usize,
     maximum: usize,
 ) -> Result<(), TaskRuntimeError> {
-    let weight = crate::tasks::store::sharing::PUBLISH_WEIGHT;
-    if publishers > batch.max(maximum.saturating_add(1)).max(weight) / weight {
+    if publishers > crate::tasks::store::sharing::publisher_limit(batch, maximum) {
         return Err(TaskRuntimeError::InvalidOptions(
             "Publisher flush exceeds its fan-out budget".into(),
         ));
@@ -370,6 +369,10 @@ mod wake_tests;
 #[cfg(all(test, feature = "migrations", feature = "test-support"))]
 #[path = "tests/cancel_tx.rs"]
 mod cancel_tx_tests;
+
+#[cfg(all(test, feature = "migrations", feature = "test-support"))]
+#[path = "tests/cancel_tree.rs"]
+mod cancel_tree_tests;
 
 fn locked_lane(conf: &crate::tasks::TaskStoreConf, lane_name: &str) -> bool {
     conf.lanes

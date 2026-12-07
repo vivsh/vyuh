@@ -1374,6 +1374,11 @@ impl Site {
         Tasks::new(client)
     }
 
+    /// Borrows the store for explicit single-Work cancellation observations.
+    pub(crate) fn task_store(&self) -> &Arc<ConfiguredTaskStore> {
+        &self.inner.task_engine.store
+    }
+
     /// Borrows the finalized lane configuration without constructing a submission client.
     pub(crate) fn task_retry(&self, lane: &str) -> Option<crate::tasks::TaskRetry> {
         self.inner

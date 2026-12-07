@@ -319,6 +319,52 @@ async fn routed_final_attempt() -> Result<(), TestError> {
     Ok(())
 }
 
+/// A live Work invocation sees committed cancellation without losing its execution permit.
+#[tokio::test]
+async fn cooperative_cancellation() -> Result<(), TestError> {
+    let (results, mut observations) = tokio::sync::mpsc::unbounded_channel();
+    let proceed = std::sync::Arc::new(tokio::sync::Notify::new());
+    let gate = proceed.clone();
+    let work = move |attempt: StepAttempt, cancellation: Cancellation, _: Data<Calculate>| {
+        let (results, gate) = (results.clone(), gate.clone());
+        async move {
+            let _ = results.send((attempt.number(), cancellation.is_cancelled().await?));
+            gate.notified().await;
+            let _ = results.send((attempt.number(), cancellation.is_cancelled().await?));
+            Ok::<_, WorkError>(())
+        }
+    };
+    let site = Site::build(
+        SiteConf::default().log_init(false),
+        bundles::bundle([bundles::work(work, TaskDefinition::new("cooperative"))]),
+    )
+    .await?;
+    let runtime = vyuh::testing::TestSite::new(site.clone());
+    runtime.start_runtime().await?;
+    let tasks = site.tasks();
+    let id = tasks
+        .submit(Calculate(1))
+        .await?
+        .id()
+        .ok_or(TestError::Missing)?;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), observations.recv()).await?,
+        Some((1, false))
+    );
+    assert!(tasks.cancel_tree(id).await.is_err());
+    tasks.cancel(id).await?;
+    proceed.notify_one();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), observations.recv()).await?,
+        Some((1, true))
+    );
+    runtime.shutdown_and_wait().await;
+    let task = tasks.get(id).await?.ok_or(TestError::Missing)?;
+    assert!(task.cancelled());
+    assert_eq!(task.status(), TaskStatus::Failed);
+    Ok(())
+}
+
 /// Waits for committed status, not for synchronous handler completion.
 async fn wait_status(site: &vyuh::Site, id: TaskId, status: TaskStatus) -> Result<(), TestError> {
     tokio::time::timeout(Duration::from_secs(3), async {
