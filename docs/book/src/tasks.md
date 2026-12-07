@@ -524,6 +524,25 @@ when a parent needs to wait for several children at once.
 contract, not a runtime waiting-on guard. Missing or no-longer-suspended parents
 do not receive a child's result. Value-only batch handlers cannot spawn children.
 
+### When a spoke needs its own hub
+
+A spoke is a child from its parent’s point of view. Use Work for a leaf effect;
+register the spoke as a Flow if it must choose and await children of its own.
+The outer hub uses the same `FlowState::spawn` either way. It knows the spoke’s
+input and final result, not its internal branches.
+
+For example, `ProduceFilm` spawns `RenderScene` and expects a `SceneResult`.
+If only inspection can determine what the scene needs, the `RenderScene` Flow
+spawns `InspectScene` Work. That Work returns a private decision:
+`Ready(scene)` or `NeedsLipSync(job)`. On resumption, `RenderScene` either
+completes with the scene or spawns the `LipSync` Flow and later returns its
+result. Each Flow checkpoints its own next step; `ProduceFilm` never routes
+lip-sync jobs.
+
+Don’t imitate a child spawn by submitting from Work and then polling or
+suspending for the result. Submission and waiting are separate operations:
+a crash can leave a detached child, or an early wakeup can be missed.
+
 ## Wait for one child with `select`
 
 A manual Flow can return `FlowState::select((fetch, timer), checkpoint)?`. Use
