@@ -124,10 +124,11 @@ impl ProviderRuntimeContract for TokenRuntime {
 
     fn logout<'a>(
         &'a self,
+        site: &'a crate::Site,
         parts: &'a Parts,
     ) -> BoxFuture<'a, Result<Vec<(axum::http::HeaderName, axum::http::HeaderValue)>, AuthError>>
     {
-        Box::pin(TokenRuntime::logout(self, parts))
+        Box::pin(TokenRuntime::logout(self, site, parts))
     }
 }
 
@@ -330,12 +331,13 @@ impl TokenRuntime {
     /// Revokes a selected credential when configured and prepares client-state removal.
     async fn logout(
         &self,
+        site: &crate::Site,
         parts: &Parts,
     ) -> Result<Vec<(axum::http::HeaderName, axum::http::HeaderValue)>, AuthError> {
         if let Some(token) = self.presented(parts).await?
             && let Some(lifecycle) = &self.lifecycle
         {
-            lifecycle.revoke(&token).await?;
+            lifecycle.revoke(site, &token).await?;
         }
         clear_locations([
             (Some(&self.access.location), self.access.csrf.as_ref()),

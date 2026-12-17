@@ -43,7 +43,10 @@ async fn provider_request_errors_are_terminal() -> Result<(), AuthError> {
         Err(AuthError::ProviderNotFound(_))
     ));
     assert!(matches!(
-        site.auth().using(UNKNOWN_PROVIDER).logout(&parts).await,
+        site.auth()
+            .using(UNKNOWN_PROVIDER)
+            .logout(&site, &parts)
+            .await,
         Err(AuthError::ProviderNotFound(_))
     ));
     Ok(())
@@ -162,7 +165,7 @@ async fn selected_logout_clears_selected_provider() -> Result<(), AuthError> {
     let mut selected_response = axum::response::Response::new(axum::body::Body::empty());
     site.auth()
         .using(ALTERNATE)
-        .logout(&parts)
+        .logout(&site, &parts)
         .await?
         .write(&mut selected_response);
     assert_eq!(
@@ -185,7 +188,7 @@ async fn logout_response_is_response_ready() -> Result<(), AuthError> {
     let response = site
         .auth()
         .using(DEFAULT_AUTH_PROVIDER)
-        .logout(&empty_parts())
+        .logout(&site, &empty_parts())
         .await?
         .into_response();
     assert_eq!(response.status(), vyuh::routes::StatusCode::OK);
@@ -205,7 +208,7 @@ async fn malformed_logout_credential_fails() -> Result<(), AuthError> {
     let result = site
         .auth()
         .using(DEFAULT_AUTH_PROVIDER)
-        .logout(&bearer_parts("malformed")?)
+        .logout(&site, &bearer_parts("malformed")?)
         .await;
     assert!(matches!(result, Err(AuthError::InvalidCredential)));
     Ok(())

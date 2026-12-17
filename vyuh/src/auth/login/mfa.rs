@@ -339,7 +339,7 @@ impl PasswordMfaRuntime {
         let user = AuthUser::new(&pending.subject).with_scopes(pending.scopes);
         let user = self.factors.verifier.verify(site, &user, &response).await?;
         let store = state_store.ok_or(AuthError::InvalidLoginState)?;
-        store.consume(&state).await?;
+        store.consume(site, &state).await?;
         let login = VerifiedLogin {
             user,
             methods: vec![self.input.method().into(), response.method.as_str().into()],

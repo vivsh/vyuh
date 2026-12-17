@@ -354,9 +354,14 @@ impl<'a> ProviderAuth<'a> {
     }
 
     /// Applies logout behavior only for this provider and returns response attachments.
-    pub async fn logout(&self, parts: &Parts) -> Result<LogoutResponse, AuthError> {
+    /// Pass the same site used to select the provider so token revocation can use its database.
+    pub async fn logout(
+        &self,
+        site: &crate::Site,
+        parts: &Parts,
+    ) -> Result<LogoutResponse, AuthError> {
         let result = async {
-            let attachments = self.provider()?.logout(parts).await?;
+            let attachments = self.provider()?.logout(site, parts).await?;
             Ok(LogoutResponse::new(attachments))
         }
         .await;
@@ -437,11 +442,12 @@ impl ProviderRuntime {
 
     async fn logout(
         &self,
+        site: &crate::Site,
         parts: &Parts,
     ) -> Result<Vec<(axum::http::HeaderName, axum::http::HeaderValue)>, AuthError> {
         if !self.capabilities().logout {
             return Err(AuthError::UnsupportedProviderCapability);
         }
-        self.0.logout(parts).await
+        self.0.logout(site, parts).await
     }
 }

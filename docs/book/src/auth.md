@@ -289,15 +289,21 @@ impl FederatedUserMapper for GoogleAccountMapper {
 ```
 
 Login terminals borrow the invoking site: `login(&site, credentials, audiences)`,
-`begin(&site, input, audiences)`, and `complete(&site, input)`. Refresh similarly
-uses `refresh(&site, parts)`. Update password/Basic, MFA, OTP, and magic-link
-handlers to pass the site. `issue(user, audiences)` and `logout(parts)` keep
-their existing signatures.
+`begin(&site, input, audiences)`, and `complete(&site, input)`. Refresh and
+logout similarly use `refresh(&site, parts)` and `logout(&site, parts)`.
+Pass the same site used to select the provider. `issue(user, audiences)` does
+not need a site argument.
 
 MFA and federated continuation state is AES-256-GCM sealed with a domain-separated
 site-secret key. New state uses the active secret and in-flight state accepts
 configured fallback secrets during rotation. The state binds login method,
 credential provider, audiences, and expiry.
+
+`LoginStateStore::consume(&self, site: &Site, state_id: &str, expires_at: i64)`
+can use `site.db()` to atomically record the first use. Completion checks the
+proof and runs the mapper or factor verifier before consuming the state. A
+replay or store error prevents credential issuance; the store does not make
+those earlier callbacks execute only once.
 
 ### Passwordless email and phone login
 
@@ -921,7 +927,11 @@ impl TokenVerifier for ActiveAccount {
 
 Use `TokenLifecycle` for refresh replay protection, token-ID revocation,
 security-version invalidation, or family logout. Lifecycle rotation completes
-before a refreshed `LoginResponse` is returned.
+before a refreshed `LoginResponse` is returned. `revoke(&self, site: &Site,
+token: &AuthToken)` can use `site.db()` without retaining a separate pool.
+The hook runs after credential and CSRF validation and must succeed before
+logout returns any cookie-clearing attachments. `validate` and `rotate`
+retain their existing signatures.
 
 ## Opaque API keys
 
@@ -979,7 +989,7 @@ async fn logout(site: Site, request: Request) -> Result<Response, Error> {
     let mut response = Json(serde_json::json!({ "ok": true })).into_response();
     let logout = site.auth()
         .using(DEFAULT_AUTH_PROVIDER)
-        .logout(&parts)
+        .logout(&site, &parts)
         .await?;
     logout.write(&mut response);
     Ok(response)
@@ -993,7 +1003,7 @@ async fn logout(site: Site, request: Request) -> Result<LogoutResponse, Error> {
     let (parts, _) = request.into_parts();
     Ok(site.auth()
         .using(DEFAULT_AUTH_PROVIDER)
-        .logout(&parts)
+        .logout(&site, &parts)
         .await?)
 }
 ```
@@ -1058,8 +1068,10 @@ as follows:
 - replace direct `AuthUser::key` access with `subject()` or `parse_subject()`;
 - select every credential operation with `using(PROVIDER)`, use `issue` for an
   already verified identity, and reserve `via(METHOD).login` for identity proof;
+- add `site: &Site` after `&self` in `TokenLifecycle::revoke` and
+  `LoginStateStore::consume` implementations; use `_: &Site` if not needed;
 - replace `logout(parts, response).await?` with an explicitly selected
-  `let logout = site.auth().using(PROVIDER).logout(parts).await?;` followed by
+  `let logout = site.auth().using(PROVIDER).logout(&site, parts).await?;` followed by
   `logout.write(response)`.
 
 Access and refresh remain `TokenKind` values inside one provider, and all

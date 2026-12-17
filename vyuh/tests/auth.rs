@@ -38,6 +38,9 @@ mod provider_flows;
 mod rotation;
 #[path = "auth/selection.rs"]
 mod selection;
+#[cfg(feature = "sqlite")]
+#[path = "auth/site_callbacks.rs"]
+mod site_callbacks;
 
 const REPORTS: Audience = Audience::new("reports");
 const ADMIN: Audience = Audience::new("admin");
@@ -393,7 +396,7 @@ impl TokenLifecycle for ReplayStore {
         Ok(())
     }
 
-    async fn revoke(&self, token: &AuthToken) -> Result<(), AuthError> {
+    async fn revoke(&self, _site: &Site, token: &AuthToken) -> Result<(), AuthError> {
         let token_id = token.token_id().ok_or(AuthError::InvalidCredential)?;
         self.consumed
             .lock()
@@ -404,7 +407,12 @@ impl TokenLifecycle for ReplayStore {
 }
 
 impl LoginStateStore for ReplayStore {
-    async fn consume(&self, state_id: &str, _expires_at: i64) -> Result<bool, AuthError> {
+    async fn consume(
+        &self,
+        _site: &Site,
+        state_id: &str,
+        _expires_at: i64,
+    ) -> Result<bool, AuthError> {
         self.consumed
             .lock()
             .map_err(|_| AuthError::Internal("login state store lock failed".into()))
@@ -1266,15 +1274,19 @@ async fn oidc_callback(
         .client_secret(vyuh::auth::KeySource::inline("test-secret"))
         .redirect_uri(format!("{issuer}/callback"))
         .mapper(TestOidcMapper);
-    let auth = AuthConf::development()
-        .method(OIDC, login)
-        .login_state_store(ReplayStore::default());
+    let auth = AuthConf::development().method(OIDC, login);
+    #[cfg(feature = "sqlite")]
+    let auth = auth.login_state_store(site_callbacks::DatabaseLoginStates);
+    #[cfg(not(feature = "sqlite"))]
+    let auth = auth.login_state_store(ReplayStore::default());
     let site = Site::build(
         config().auth(auth).timezone("Asia/Kolkata"),
         bundles::Bundle::default(),
     )
     .await
     .map_err(auth_error)?;
+    #[cfg(feature = "sqlite")]
+    site_callbacks::create_login_states(&site).await?;
     let selected = site.auth().using(DEFAULT_AUTH_PROVIDER).via(OIDC);
     let challenge = selected
         .begin(&site, FederatedStart::new(), &[REPORTS])
@@ -1282,6 +1294,11 @@ async fn oidc_callback(
     let callback = oidc_test_callback(&oidc_state, challenge.redirect_url(), matching_nonce)?;
     let result = selected.complete(&site, callback).await;
     server.abort();
+    #[cfg(feature = "sqlite")]
+    assert_eq!(
+        site_callbacks::login_state_count(&site).await?,
+        i64::from(matching_nonce)
+    );
     if matching_nonce {
         assert!(!result?.credentials().access().is_empty());
     } else {

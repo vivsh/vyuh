@@ -417,7 +417,7 @@ impl FederatedRuntime {
         let mapper = self.mapper()?;
         let user = mapper.map(site, &identity).await?;
         let store = state_store.ok_or(AuthError::InvalidLoginState)?;
-        store.consume(&state).await?;
+        store.consume(site, &state).await?;
         let login = verified_federated(user, &identity);
         Ok(CompletedLogin {
             login,

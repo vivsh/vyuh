@@ -384,7 +384,7 @@ async fn logout(site: Site, request: Request) -> Result<CookieJson<OkOut>, Error
     let logout = site
         .auth()
         .using(vyuh::auth::DEFAULT_AUTH_PROVIDER)
-        .logout(&parts)
+        .logout(&site, &parts)
         .await?;
     logout.write(response.response_mut());
     Ok(response)

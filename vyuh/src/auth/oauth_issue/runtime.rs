@@ -246,7 +246,11 @@ impl ProviderRuntimeContract for IssuerRuntime {
     ) -> BoxFuture<'a, Result<LoginResponse, AuthError>> {
         Box::pin(async { Err(AuthError::UnsupportedProviderCapability) })
     }
-    fn logout<'a>(&'a self, _: &'a Parts) -> BoxFuture<'a, Result<ResponseHeaders, AuthError>> {
+    fn logout<'a>(
+        &'a self,
+        _site: &'a crate::Site,
+        _parts: &'a Parts,
+    ) -> BoxFuture<'a, Result<ResponseHeaders, AuthError>> {
         Box::pin(async { Err(AuthError::UnsupportedProviderCapability) })
     }
 }

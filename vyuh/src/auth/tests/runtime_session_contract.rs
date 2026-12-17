@@ -116,6 +116,7 @@ impl ProviderRuntimeContract for MockSessionRuntime {
     }
     fn logout<'a>(
         &'a self,
+        _site: &'a crate::Site,
         parts: &'a Parts,
     ) -> BoxFuture<'a, Result<Vec<(axum::http::HeaderName, axum::http::HeaderValue)>, AuthError>>
     {
@@ -166,6 +167,6 @@ async fn stateful_provider_fits_runtime_contract() -> Result<(), AuthError> {
     assert_eq!(user.subject(), "session-user");
     let refreshed = runtime.refresh(&site, "session-id", &parts).await?;
     assert_eq!(refreshed.credentials().access(), "session-id");
-    assert!(runtime.logout(&parts).await?.is_empty());
+    assert!(runtime.logout(&site, &parts).await?.is_empty());
     Ok(())
 }

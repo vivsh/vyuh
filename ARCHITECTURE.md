@@ -767,10 +767,11 @@ build. Redis, if added, uses Pub/Sub rather than Streams for this mechanism.
    and federated discovery state is initialized before the site starts; JWT
    validation also initializes JWKS state. Introspection credentials are resolved
    during blocking preparation, and the built provider owns its HTTPS validator.
-   Account-resolution callbacks borrow the invoking `Site` for application
-   lookups through `site.db()`. Method login, flow initiation/completion, and
-   refresh pass `&site` as their first terminal argument; callback runtimes do
-   not retain a site. Claim conversion and codecs remain context-free.
+   Account-resolution, token revocation, and login continuation consumption
+   callbacks borrow the invoking `Site` for application storage through
+   `site.db()`. Method login, flow initiation/completion, refresh, and logout
+   pass `&site` as their first terminal argument; callback runtimes do not
+   retain a site. Claim conversion and codecs remain context-free.
    Application-owned routes select identity proof with `.via(...)`, while
    password, Basic, MFA, and optional federated methods delegate successful
    proof to the selected credential provider.

@@ -436,7 +436,11 @@ impl ProviderRuntimeContract for IdTokenRuntime {
         Box::pin(async { Err(AuthError::UnsupportedProviderCapability) })
     }
 
-    fn logout<'a>(&'a self, parts: &'a Parts) -> BoxFuture<'a, Result<ResponseHeaders, AuthError>> {
+    fn logout<'a>(
+        &'a self,
+        _site: &'a crate::Site,
+        parts: &'a Parts,
+    ) -> BoxFuture<'a, Result<ResponseHeaders, AuthError>> {
         Box::pin(async move { self.logout_headers(parts) })
     }
 }

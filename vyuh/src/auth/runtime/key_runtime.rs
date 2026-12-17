@@ -93,6 +93,7 @@ impl ProviderRuntimeContract for KeyRuntime {
 
     fn logout<'a>(
         &'a self,
+        _site: &'a crate::Site,
         parts: &'a Parts,
     ) -> BoxFuture<'a, Result<Vec<(axum::http::HeaderName, axum::http::HeaderValue)>, AuthError>>
     {

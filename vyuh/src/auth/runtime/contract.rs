@@ -96,7 +96,11 @@ pub(crate) trait ProviderRuntimeContract: Send + Sync {
         raw: &'a str,
         parts: &'a Parts,
     ) -> BoxFuture<'a, Result<LoginResponse, AuthError>>;
-    fn logout<'a>(&'a self, parts: &'a Parts) -> BoxFuture<'a, Result<ResponseHeaders, AuthError>>;
+    fn logout<'a>(
+        &'a self,
+        site: &'a crate::Site,
+        parts: &'a Parts,
+    ) -> BoxFuture<'a, Result<ResponseHeaders, AuthError>>;
 }
 
 pub(crate) type ResponseHeaders = Vec<(axum::http::HeaderName, axum::http::HeaderValue)>;

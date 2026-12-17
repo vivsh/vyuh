@@ -545,7 +545,7 @@ async fn opaque_key_logout_revokes_when_configured() -> Result<(), AuthError> {
         .map_err(auth_error)?;
     let parts = request.into_parts().0;
     let mut response = axum::response::Response::new(axum::body::Body::empty());
-    let logout = site.auth().using(API_KEY).logout(&parts).await?;
+    let logout = site.auth().using(API_KEY).logout(&site, &parts).await?;
     logout.write(&mut response);
     assert!(revoked.load(Ordering::Relaxed));
     Ok(())
@@ -738,7 +738,7 @@ async fn cookie_logout_clears_complete_provider_state() -> Result<(), AuthError>
     let logout = site
         .auth()
         .using(DEFAULT_AUTH_PROVIDER)
-        .logout(&request)
+        .logout(&site, &request)
         .await?;
     logout.write(&mut response);
     assert_eq!(response.headers().get_all("set-cookie").iter().count(), 4);

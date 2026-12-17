@@ -239,7 +239,7 @@ where
 
     /// Completes a multi-step login and issues the credentials bound at `begin`.
     ///
-    /// Borrows the invoking site for verified federated account mapping. Returns an error
+    /// Borrows the invoking site for identity callbacks and state consumption. Returns an error
     /// if identity proof, account policy, continuation state, or credential issuance fails.
     pub async fn complete(
         &self,

@@ -81,9 +81,11 @@ pub trait TokenLifecycle: Send + Sync + 'static {
         replacement: &'a RefreshMetadata,
     ) -> impl Future<Output = Result<(), AuthError>> + Send + 'a;
 
-    /// Revokes the presented token or its containing family.
+    /// Revokes the presented token or its containing family using the invoking site.
+    /// An error prevents logout from returning credential-clearing attachments.
     fn revoke<'a>(
         &'a self,
+        site: &'a crate::Site,
         token: &'a AuthToken,
     ) -> impl Future<Output = Result<(), AuthError>> + Send + 'a;
 }
@@ -95,7 +97,11 @@ pub(crate) trait ErasedLifecycle: Send + Sync {
         current: &'a AuthToken,
         replacement: &'a RefreshMetadata,
     ) -> BoxFuture<'a, Result<(), AuthError>>;
-    fn revoke<'a>(&'a self, token: &'a AuthToken) -> BoxFuture<'a, Result<(), AuthError>>;
+    fn revoke<'a>(
+        &'a self,
+        site: &'a crate::Site,
+        token: &'a AuthToken,
+    ) -> BoxFuture<'a, Result<(), AuthError>>;
 }
 
 impl<T: TokenLifecycle> ErasedLifecycle for T {
@@ -111,8 +117,12 @@ impl<T: TokenLifecycle> ErasedLifecycle for T {
         Box::pin(TokenLifecycle::rotate(self, current, replacement))
     }
 
-    fn revoke<'a>(&'a self, token: &'a AuthToken) -> BoxFuture<'a, Result<(), AuthError>> {
-        Box::pin(TokenLifecycle::revoke(self, token))
+    fn revoke<'a>(
+        &'a self,
+        site: &'a crate::Site,
+        token: &'a AuthToken,
+    ) -> BoxFuture<'a, Result<(), AuthError>> {
+        Box::pin(TokenLifecycle::revoke(self, site, token))
     }
 }
 

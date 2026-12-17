@@ -424,9 +424,11 @@ pub(crate) struct SealedLoginState {
 
 /// Application storage for atomically consuming login continuation IDs.
 pub trait LoginStateStore: Send + Sync + 'static {
-    /// Returns `true` only when this continuation ID is consumed for the first time.
+    /// Atomically consumes a continuation ID using the invoking site.
+    /// Returns `true` on first use, `false` for a replay, or an error if storage fails.
     fn consume<'a>(
         &'a self,
+        site: &'a crate::Site,
         state_id: &'a str,
         expires_at: i64,
     ) -> impl Future<Output = Result<bool, AuthError>> + Send + 'a;
@@ -435,6 +437,7 @@ pub trait LoginStateStore: Send + Sync + 'static {
 trait ErasedLoginStateStore: Send + Sync {
     fn consume<'a>(
         &'a self,
+        site: &'a crate::Site,
         state_id: &'a str,
         expires_at: i64,
     ) -> BoxFuture<'a, Result<bool, AuthError>>;
@@ -443,10 +446,11 @@ trait ErasedLoginStateStore: Send + Sync {
 impl<T: LoginStateStore> ErasedLoginStateStore for T {
     fn consume<'a>(
         &'a self,
+        site: &'a crate::Site,
         state_id: &'a str,
         expires_at: i64,
     ) -> BoxFuture<'a, Result<bool, AuthError>> {
-        Box::pin(LoginStateStore::consume(self, state_id, expires_at))
+        Box::pin(LoginStateStore::consume(self, site, state_id, expires_at))
     }
 }
 
@@ -458,8 +462,16 @@ impl LoginStateStoreRuntime {
         Self(Arc::new(value))
     }
 
-    pub(crate) async fn consume(&self, state: &SealedLoginState) -> Result<(), AuthError> {
-        if self.0.consume(&state.state_id, state.expires_at).await? {
+    pub(crate) async fn consume(
+        &self,
+        site: &crate::Site,
+        state: &SealedLoginState,
+    ) -> Result<(), AuthError> {
+        if self
+            .0
+            .consume(site, &state.state_id, state.expires_at)
+            .await?
+        {
             return Ok(());
         }
         Err(AuthError::InvalidLoginState)
