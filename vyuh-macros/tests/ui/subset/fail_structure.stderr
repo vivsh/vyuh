@@ -1,0 +1,61 @@
+error: field `titel` does not exist in `Note`; did you mean `title`?
+ --> tests/ui/subset/fail_structure.rs:1:24
+  |
+1 | #[vyuh::subset(Unknown(titel))]
+  |                        ^^^^^
+
+error: field `id` is selected more than once
+ --> tests/ui/subset/fail_structure.rs:7:29
+  |
+7 | #[vyuh::subset(Repeated(id, id, other))]
+  |                             ^^
+
+error: field `other` does not exist in `Duplicate`
+ --> tests/ui/subset/fail_structure.rs:7:33
+  |
+7 | #[vyuh::subset(Repeated(id, id, other))]
+  |                                 ^^^^^
+
+error: a subset must select at least one field
+  --> tests/ui/subset/fail_structure.rs:12:16
+   |
+12 | #[vyuh::subset(Empty())]
+   |                ^^^^^
+
+error: subset name must differ from its source struct
+  --> tests/ui/subset/fail_structure.rs:17:16
+   |
+17 | #[vyuh::subset(Same(id))]
+   |                ^^^^
+
+error: subset does not support generic structs
+  --> tests/ui/subset/fail_structure.rs:23:15
+   |
+23 | struct Generic<T> {
+   |               ^^^
+
+error: subset requires a named-field struct
+  --> tests/ui/subset/fail_structure.rs:28:8
+   |
+28 | struct Tuple(i64);
+   |        ^^^^^
+
+error: subset requires a named-field struct
+  --> tests/ui/subset/fail_structure.rs:31:8
+   |
+31 | struct Unit;
+   |        ^^^^
+
+error: subset requires a named-field struct
+  --> tests/ui/subset/fail_structure.rs:34:1
+   |
+34 | / enum Enum {
+35 | |     Value,
+36 | | }
+   | |_^
+
+error: field `next` uses `Self`; copying it would change the type in the subset; use the source struct's name instead
+  --> tests/ui/subset/fail_structure.rs:40:11
+   |
+40 |     next: Option<Box<Self>>,
+   |           ^^^^^^^^^^^^^^^^^

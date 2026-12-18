@@ -682,6 +682,10 @@ compact while feeding metadata into the runtime:
   Vyuh applications on one database runtime identity without a direct Mool
   dependency. Validation and schema macros generate their corresponding
   integration code.
+- `#[vyuh::subset]` generates ordinary independent structs from explicitly
+  selected source fields. Parsing, validation, and field selection are
+  compilation-local; generated derives are the normal Rust and Mool derives.
+  No runtime types, registry, conversion, or database query machinery is added.
 - Macro implementation should keep parsing, validation, diagnostics, and code
   generation separated.
 

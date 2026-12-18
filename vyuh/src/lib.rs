@@ -70,3 +70,15 @@ pub use validation::{
     Valid, ValidRejection, Validate, ValidationError, ValidationReport, ValidationSchema,
 };
 pub use vyuh_macros::{MultipartData, test};
+
+/// Generates ordinary structs from explicitly selected source fields.
+/// The selected fields retain their types and annotations; incompatible
+/// derives fail with the normal Rust diagnostics.
+///
+/// ```compile_fail,E0204
+/// #[vyuh::subset(CopyRow(name), derive(Copy, Clone))]
+/// struct Source {
+///     name: String,
+/// }
+/// ```
+pub use vyuh_macros::subset;

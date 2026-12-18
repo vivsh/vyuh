@@ -15,6 +15,7 @@ mod schema;
 mod schemable;
 mod service;
 mod signal;
+mod subset;
 mod task;
 mod test;
 mod url_info;
@@ -22,6 +23,18 @@ mod validate;
 
 use proc_macro::TokenStream;
 extern crate proc_macro;
+
+/// Generates an independent named-field struct using selected source fields.
+///
+/// `#[subset(Summary(id, title))]` inherits source derives. Use
+/// `derive(...)` to replace them or `derive()` for no derives. Field
+/// attributes and visibility are preserved; other container attributes can
+/// be declared explicitly in the subset. Unsupported shapes fail at compile time.
+/// Place subset attributes before derives and other transforming macros.
+#[proc_macro_attribute]
+pub fn subset(attr: TokenStream, item: TokenStream) -> TokenStream {
+    subset::expand(attr.into(), item.into()).into()
+}
 
 /// Derives the Validate trait for data validation.
 ///

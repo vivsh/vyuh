@@ -656,7 +656,74 @@ backrefs with `Vec<T>` fields.
 
 Every record projection describes exactly what the query selects. Keep list,
 detail, admin, and export shapes as small `Record` structs instead of relying
-on implicit field loading:
+on implicit field loading.
+
+For projections that are exact subsets of a model, `#[vyuh::subset]` avoids
+repeating field declarations. The generated type is an ordinary Rust struct:
+
+```rust
+use serde::Serialize;
+use vyuh::db;
+
+#[vyuh::subset(PostSummary(id, title), derive(db::Record, Serialize), #[table(name = "posts")])]
+#[vyuh::subset(PostDetail(id, title, body), derive(db::Record, Serialize), #[table(name = "posts")])]
+#[derive(db::Model)]
+#[table(name = "posts")]
+struct Post {
+    id: i64,
+    #[column(name = "display_title")]
+    title: String,
+    body: String,
+}
+
+let query = db::from(Post::table()).all::<PostSummary>();
+```
+
+This generates the same projection as the following handwritten struct, with
+no runtime work or new query machinery:
+
+```rust,ignore
+#[derive(db::Record, Serialize)]
+#[table(name = "posts")]
+struct PostSummary {
+    id: i64,
+    #[column(name = "display_title")]
+    title: String,
+}
+```
+
+Place subset attributes before derives and other transforming macros. List the
+fields to include in their desired order. The source and field visibility,
+types, and all selected field annotations (including documentation, Serde,
+validation, and conditional compilation) are preserved. Incompatible field
+annotations are not discarded; use compatible derives or a handwritten
+projection. Omit `derive(...)` to inherit source derives, specify it to replace
+them, or use `derive()` for none. For model projections normally use
+`derive(db::Record, ...)`, not `db::Model`.
+
+Container attributes such as `#[table(...)]`, `#[repr(...)]`, and Serde
+container options are not inherited. A Mool record selected from a physical
+table must explicitly map to that table's name (and schema, if applicable),
+just as a handwritten record does. Further container attributes can be supplied
+using their ordinary Rust syntax:
+
+```rust,ignore
+#[vyuh::subset(
+    Summary(id, created_at),
+    derive(db::Record, Serialize),
+    #[table(name = "posts")],
+    #[serde(rename_all = "camelCase")]
+)]
+```
+
+Source conditional-compilation gates also gate the generated type. Subsets
+currently require named, non-generic structs; selected field types cannot use
+`Self` to refer to the source. Only explicitly listed fields are included, but
+the application remains responsible for authorization and the generated type's
+container-level serialization policy.
+
+Use ordinary record declarations for more complex projections, such as
+references and additional fields:
 
 ```rust
 use vyuh::prelude::*;

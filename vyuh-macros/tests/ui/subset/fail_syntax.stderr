@@ -1,0 +1,29 @@
+error: expected fields in parentheses: Subset(field, ...)
+ --> tests/ui/subset/fail_syntax.rs:1:23
+  |
+1 | #[vyuh::subset(Missing, derive(Debug))]
+  |                       ^
+
+error: expected derive(...) or an attribute #[...]
+ --> tests/ui/subset/fail_syntax.rs:6:29
+  |
+6 | #[vyuh::subset(Unknown(id), ignored)]
+  |                             ^^^^^^^
+
+error: subset derives are specified more than once
+  --> tests/ui/subset/fail_syntax.rs:11:45
+   |
+11 | #[vyuh::subset(Repeated(id), derive(Clone), derive(Debug))]
+   |                                             ^^^^^^
+
+error: specify subset derives with derive(...), not #[derive(...)]
+  --> tests/ui/subset/fail_syntax.rs:16:25
+   |
+16 | #[vyuh::subset(Raw(id), #[derive(Debug)])]
+   |                         ^^^^^^^^^^^^^^^^
+
+error: expected identifier
+  --> tests/ui/subset/fail_syntax.rs:21:30
+   |
+21 | #[vyuh::subset(Malformed(id, 42))]
+   |                              ^^
