@@ -18,6 +18,29 @@ use crate::{
     site::PartialSite,
 };
 
+/// Declares a service type without registering or constructing it.
+/// Facades must be implemented by the service and usable as trait objects.
+///
+/// ```compile_fail
+/// use vyuh::services;
+/// trait Mailer: Send + Sync {}
+/// #[services::service(expose(Mailer))]
+/// struct UnimplementedMailer;
+/// ```
+///
+/// ```compile_fail
+/// use vyuh::services;
+/// #[services::service(unknown)]
+/// struct App;
+/// ```
+///
+/// ```compile_fail
+/// use vyuh::services;
+/// #[services::service(expose())]
+/// struct App;
+/// ```
+pub use vyuh_macros::declare_service as service;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceError {
     /// Identifies the service whose factory, exposure, or worker registration failed.
@@ -394,6 +417,7 @@ impl ServiceHandler {
     }
 }
 
+/// A site-owned component whose factory transfers exclusive ownership to Vyuh.
 pub trait Service: Sized + Send + Sync + 'static {
     fn expose(_exposer: &mut ServiceExposer<Self>) -> Result<(), ServiceError> {
         Ok(())
@@ -408,41 +432,82 @@ pub trait Service: Sized + Send + Sync + 'static {
     }
 }
 
-/// An owned service returned by a factory for exclusive initialization by Vyuh.
-pub struct ServiceInstance<T: Service>(pub T);
-
 /// Accepted service factory outputs, preserving the concrete service type.
 ///
-/// This sealed constraint accepts only [`ServiceInstance<T>`] and
-/// `Result<ServiceInstance<T>, ServiceError>`. Conversion uses the existing
+/// This sealed constraint accepts an owned service `T` or
+/// `Result<T, ServiceError>`. Conversion uses the existing
 /// callable output path; factory errors abort site assembly.
-pub trait ServiceOutput<T: Service>: private::Sealed + callables::IntoOutput<ServiceError> {}
+/// Pre-shared instances and other error types are not accepted:
+///
+/// ```compile_fail
+/// use vyuh::prelude::*;
+/// use std::sync::Arc;
+/// #[services::service]
+/// struct App;
+/// let _ = bundles::service(|| async { Arc::new(App) });
+/// ```
+///
+/// ```compile_fail
+/// use vyuh::prelude::*;
+/// #[services::service]
+/// struct App;
+/// let _ = bundles::service(|| async { Ok::<App, std::io::Error>(App) });
+/// ```
+///
+/// ```compile_fail
+/// use vyuh::prelude::*;
+/// use std::sync::Arc;
+/// #[services::service]
+/// struct App;
+/// let _ = bundles::service(|| async { ServiceRef::from(Arc::new(App)) });
+/// ```
+///
+/// Service outputs do not become ordinary signal outputs:
+///
+/// ```compile_fail
+/// use vyuh::prelude::*;
+/// #[services::service]
+/// struct App;
+/// #[bundles::signal]
+/// async fn invalid(_data: Data<String>) -> App { App }
+/// let _ = bundles::bundle! { invalid };
+/// ```
+/// Nor can an application relabel an output as a different concrete service:
+///
+/// ```compile_fail
+/// use vyuh::services::{Service, ServiceOutput};
+/// struct App;
+/// struct Other;
+/// impl Service for App {}
+/// impl Service for Other {}
+/// impl ServiceOutput<Other> for App {}
+/// ```
+pub trait ServiceOutput<T: Service>:
+    private::Sealed<T> + callables::IntoOutput<ServiceError>
+{
+}
 
-impl<T: Service> ServiceOutput<T> for ServiceInstance<T> {}
-impl<T: Service> ServiceOutput<T> for Result<ServiceInstance<T>, ServiceError> {}
+impl<T: Service> ServiceOutput<T> for T {}
+impl<T: Service> ServiceOutput<T> for Result<T, ServiceError> {}
 
 mod private {
-    pub trait Sealed {}
+    // Sealing the service type as well as the output prevents users from
+    // supplying a different registry identity for their own Service type.
+    pub trait Sealed<T: super::Service> {}
 
-    impl<T: super::Service> Sealed for super::ServiceInstance<T> {}
-    impl<T: super::Service> Sealed for Result<super::ServiceInstance<T>, super::ServiceError> {}
+    impl<T: super::Service> Sealed<T> for T {}
+    impl<T: super::Service> Sealed<T> for Result<T, super::ServiceError> {}
 }
 
-impl<E, T: Service> callables::IntoOutput<E> for ServiceInstance<T> {
-    fn into_output(self) -> Result<callables::DataBox, E> {
-        Ok(callables::DataBox::new(self.0))
+impl<T: Service> callables::IntoOutput<ServiceError> for T {
+    fn into_output(self) -> Result<callables::DataBox, ServiceError> {
+        Ok(callables::DataBox::new(self))
     }
 }
 
-impl<T: Service> callables::IntoReturnPart for ServiceInstance<T> {
+impl<T: Service> callables::IntoReturnPart for T {
     fn into_return_part() -> callables::ReturnPart {
         callables::ReturnPart::Empty
-    }
-}
-
-impl<T: Service> From<T> for ServiceInstance<T> {
-    fn from(t: T) -> Self {
-        ServiceInstance(t)
     }
 }
 

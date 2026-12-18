@@ -325,11 +325,12 @@ The `vyuh` crate is organized around these subsystems:
   commands, signals, emitters, and tasks. Canonical UUID-backed `OperationId`
   values identify registered metadata independently of OpenAPI string IDs.
 - `services` constructs site-owned dependencies before runtime startup. A sealed
-  output constraint accepts owned `ServiceInstance<T>` values and fallible
-  `Result<ServiceInstance<T>, ServiceError>` factories through the same callable
+  output constraint accepts owned service values `T` and fallible
+  `Result<T, ServiceError>` factories through the same callable
   conversion. Initialization retains unique ownership before exposing facades;
   factory errors propagate through `SiteError` and drop assembly-owned resources
-  without starting registered workers. No separate construction runtime exists.
+  without starting registered workers. Factory signature metadata and service
+  records remain available for console inspection. No separate construction runtime exists.
 - `db` provides backend-selected SQLx aliases, source-first typed query
   builders, dialect-specific SQL rendering and validation, typed function and
   expression extension hooks, sessions, placeholder handling, mock sessions,
@@ -669,6 +670,9 @@ compact while feeding metadata into the runtime:
 
 - Route, signal, work, work-batch, flow, cron, periodic, and asset macros
   generate bundle parts.
+- `services::service` generates only a `Service` trait implementation, optionally
+  invoking `ServiceExposer::expose` with typed facade coercions. The factory
+  macro `bundles::service` registers the same callable as direct registration.
 - The MCP tool attribute generates the same named bundle part and typed
   `McpToolConf` as direct registration. The runtime validates both forms.
 - `embed_asset!` delegates directory discovery and force-mode expansion to Rust

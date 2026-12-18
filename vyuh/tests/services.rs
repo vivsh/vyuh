@@ -11,8 +11,8 @@ use vyuh::{
     db::DbPool,
     routes::Html,
     services::{
-        Service, ServiceBuildContext, ServiceError, ServiceExposer, ServiceHandler,
-        ServiceInstance, ServiceRef, ServiceRunner,
+        self, Service, ServiceBuildContext, ServiceError, ServiceExposer, ServiceHandler,
+        ServiceRef, ServiceRunner,
     },
     testing::TestSite,
 };
@@ -29,12 +29,12 @@ fn test_conf() -> SiteConf {
 }
 
 #[bundles::service]
-async fn fallible_greeting() -> Result<ServiceInstance<GreetingService>, ServiceError> {
-    Ok(GreetingService.into())
+async fn fallible_greeting() -> Result<GreetingService, ServiceError> {
+    Ok(GreetingService)
 }
 
 #[bundles::service]
-async fn failed_construction() -> Result<ServiceInstance<CounterService>, ServiceError> {
+async fn failed_construction() -> Result<CounterService, ServiceError> {
     Err(construction_error())
 }
 
@@ -73,8 +73,8 @@ fn assert_construction_error(error: vyuh::SiteError) {
 /// Fallible direct factories retain build-context extraction and concrete service lookup.
 #[tokio::test]
 async fn fallible_direct_factory_builds() -> Result<(), vyuh::SiteError> {
-    async fn factory(db: DbPool) -> Result<ServiceInstance<DbBackedService>, ServiceError> {
-        Ok(DbBackedService { _db: db }.into())
+    async fn factory(db: DbPool) -> Result<DbBackedService, ServiceError> {
+        Ok(DbBackedService { _db: db })
     }
     let site = Site::build(test_conf(), bundles::bundle([bundles::service(factory)])).await?;
     assert!(site.service::<DbBackedService>().is_ok());
@@ -116,13 +116,13 @@ async fn fallible_macro_factory_prevents_serving() {
     }
 }
 
-/// Existing generic wrappers need no new bounds, and all three generic positions remain valid.
+/// Generic registrations and both direct and fallible closures infer the service type.
 #[test]
 fn typed_factory_registration_preserves_inference() {
     fn legacy<T, H, Args>(handler: H) -> bundles::BundlePart
     where
         T: Service,
-        H: vyuh::callables::Specable<Args, Output = ServiceInstance<T>> + Send + Sync + 'static,
+        H: vyuh::callables::Specable<Args, Output = T> + Send + Sync + 'static,
         Args: vyuh::callables::FromContext<ServiceBuildContext>
             + vyuh::callables::IntoArgSpecs
             + Send
@@ -131,8 +131,9 @@ fn typed_factory_registration_preserves_inference() {
         bundles::service::<T, H, Args>(handler)
     }
     let _ = legacy(direct_counter_service);
-    let _ = legacy(|| async { CounterService::default().into() });
-    let _ = bundles::service(|| async { ServiceInstance(CounterService::default()) });
+    let _ = legacy(|| async { CounterService::default() });
+    let _ = bundles::service(|| async { CounterService::default() });
+    let _ = bundles::service(|| async { Ok(CounterService::default()) });
     let _ = bundles::service::<CounterService, _, ()>(direct_counter_service);
     let _ = bundles::service::<GreetingService, _, ()>(fallible_greeting);
     let _ = ServiceHandler::new(direct_counter_service);
@@ -185,14 +186,14 @@ async fn failed_assembly_drops_owned_resources() {
     let later = later_calls.clone();
     let skipped = move || {
         later.fetch_add(1, Ordering::SeqCst);
-        std::future::ready(ServiceInstance(GreetingService))
+        std::future::ready(GreetingService)
     };
     let failed_drops = dropped.clone();
     let failure = move || {
         let resource = DropProbe(failed_drops.clone());
         async move {
             let _resource = resource;
-            Err::<ServiceInstance<CounterService>, _>(construction_error())
+            Err::<CounterService, _>(construction_error())
         }
     };
     let result = Site::build(
@@ -219,8 +220,7 @@ fn owned_factory(
     dropped: &Arc<AtomicUsize>,
     initialized: &Arc<AtomicUsize>,
     started: &Arc<AtomicUsize>,
-) -> impl Fn() -> std::future::Ready<Result<ServiceInstance<OwnedService>, ServiceError>> + Clone + use<>
-{
+) -> impl Fn() -> std::future::Ready<Result<OwnedService, ServiceError>> + Clone + use<> {
     let dropped = dropped.clone();
     let initialized = initialized.clone();
     let started = started.clone();
@@ -230,8 +230,7 @@ fn owned_factory(
             worker_resource: Some(DropProbe(dropped.clone())),
             initialized: initialized.clone(),
             started: started.clone(),
-        }
-        .into()))
+        }))
     }
 }
 
@@ -263,6 +262,7 @@ async fn fallible_service_preserves_worker_lifecycle() -> Result<(), vyuh::SiteE
 }
 
 #[derive(Default)]
+#[services::service]
 struct CounterService {
     value: AtomicUsize,
 }
@@ -273,15 +273,13 @@ impl CounterService {
     }
 }
 
-impl Service for CounterService {}
-
 #[bundles::service]
-async fn macro_counter_service() -> ServiceInstance<CounterService> {
-    CounterService::default().into()
+async fn macro_counter_service() -> CounterService {
+    CounterService::default()
 }
 
-async fn direct_counter_service() -> ServiceInstance<CounterService> {
-    CounterService::default().into()
+async fn direct_counter_service() -> CounterService {
+    CounterService::default()
 }
 
 #[bundles::route(path = "/count")]
@@ -349,12 +347,12 @@ async fn services_direct_registration_matches_macro_registration() {
 
 #[tokio::test]
 async fn services_duplicate_concrete_services_fail_site_build() {
-    async fn one() -> ServiceInstance<CounterService> {
-        CounterService::default().into()
+    async fn one() -> CounterService {
+        CounterService::default()
     }
 
-    async fn two() -> ServiceInstance<CounterService> {
-        CounterService::default().into()
+    async fn two() -> CounterService {
+        CounterService::default()
     }
 
     let err = vyuh::Site::build(
@@ -375,6 +373,11 @@ trait Greeting: Send + Sync {
     fn greeting(&self) -> &'static str;
 }
 
+trait HealthCheck: Send + Sync {
+    fn healthy(&self) -> bool;
+}
+
+#[services::service(expose(Greeting, HealthCheck))]
 struct GreetingService;
 
 impl Greeting for GreetingService {
@@ -383,31 +386,43 @@ impl Greeting for GreetingService {
     }
 }
 
-impl Service for GreetingService {
-    fn expose(exposer: &mut ServiceExposer<Self>) -> Result<(), ServiceError> {
-        exposer.expose(|service| service as Arc<dyn Greeting>)
+impl HealthCheck for GreetingService {
+    fn healthy(&self) -> bool {
+        true
     }
 }
 
 #[bundles::service]
-async fn greeting_service() -> ServiceInstance<GreetingService> {
-    GreetingService.into()
+async fn greeting_service() -> GreetingService {
+    GreetingService
 }
 
+/// Both generated facades are coercions of the original concrete allocation.
 #[tokio::test]
-async fn services_trait_facade_exposure_returns_trait_object() {
+async fn services_trait_facade_exposure_returns_trait_object() -> Result<(), vyuh::SiteError> {
     let site = vyuh::Site::build(
         test_conf(),
         bundles::bundle! {
             greeting_service,
         },
     )
-    .await
-    .unwrap();
+    .await?;
 
-    let greeting = site.service::<dyn Greeting>().unwrap();
+    let concrete = site.service::<GreetingService>()?;
+    let greeting = site.service::<dyn Greeting>()?;
+    let health = site.service::<dyn HealthCheck>()?;
     assert_eq!(greeting.greeting(), "hello");
+    assert!(health.healthy());
+    assert!(std::ptr::addr_eq(
+        Arc::as_ptr(&concrete),
+        Arc::as_ptr(&greeting)
+    ));
+    assert!(std::ptr::addr_eq(
+        Arc::as_ptr(&concrete),
+        Arc::as_ptr(&health)
+    ));
     site.shutdown_and_wait().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -426,8 +441,8 @@ async fn services_duplicate_trait_facades_fail_site_build() {
         }
     }
 
-    async fn other_greeting_service() -> ServiceInstance<OtherGreetingService> {
-        OtherGreetingService.into()
+    async fn other_greeting_service() -> OtherGreetingService {
+        OtherGreetingService
     }
 
     let err = vyuh::Site::build(
@@ -449,8 +464,8 @@ struct DbBackedService {
 
 impl Service for DbBackedService {}
 
-async fn db_backed_service(db: DbPool) -> ServiceInstance<DbBackedService> {
-    DbBackedService { _db: db }.into()
+async fn db_backed_service(db: DbPool) -> DbBackedService {
+    DbBackedService { _db: db }
 }
 
 struct ContextBuiltService {
@@ -459,8 +474,8 @@ struct ContextBuiltService {
 
 impl Service for ContextBuiltService {}
 
-async fn context_built_service(ctx: ServiceBuildContext) -> ServiceInstance<ContextBuiltService> {
-    ContextBuiltService { _db: ctx.db() }.into()
+async fn context_built_service(ctx: ServiceBuildContext) -> ContextBuiltService {
+    ContextBuiltService { _db: ctx.db() }
 }
 
 #[tokio::test]
@@ -507,11 +522,10 @@ impl Service for WorkerProbe {
     }
 }
 
-async fn worker_probe_service() -> ServiceInstance<WorkerProbe> {
+async fn worker_probe_service() -> WorkerProbe {
     WorkerProbe {
         calls: Arc::new(AtomicUsize::new(0)),
     }
-    .into()
 }
 
 #[tokio::test]
@@ -552,11 +566,10 @@ impl Service for FailingWorkerProbe {
     }
 }
 
-async fn failing_worker_probe_service() -> ServiceInstance<FailingWorkerProbe> {
+async fn failing_worker_probe_service() -> FailingWorkerProbe {
     FailingWorkerProbe {
         calls: Arc::new(AtomicUsize::new(0)),
     }
-    .into()
 }
 
 #[tokio::test]

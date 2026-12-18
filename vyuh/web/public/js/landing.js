@@ -201,16 +201,14 @@ async fn events(
       "No separate mini-framework for workers",
     ],
     code: `use vyuh::prelude::*;
-use vyuh::services::{ServiceInstance, ServiceRef};
 
 #[derive(Default)]
+#[services::service]
 struct SearchIndex;
 
-impl vyuh::services::Service for SearchIndex {}
-
 #[bundles::service]
-async fn search_index() -> ServiceInstance<SearchIndex> {
-    SearchIndex::default().into()
+async fn search_index() -> SearchIndex {
+    SearchIndex::default()
 }
 
 #[bundles::route(path = "/search")]

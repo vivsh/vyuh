@@ -525,6 +525,15 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
     service::parse_service(attr, item)
 }
 
+/// Implements `Service` for a struct, optionally exposing trait-object facades.
+///
+/// Use `#[services::service]` or `#[services::service(expose(Mailer, HealthCheck))]`.
+/// This only declares the type; register a factory separately with `bundles::service`.
+#[proc_macro_attribute]
+pub fn declare_service(attr: TokenStream, item: TokenStream) -> TokenStream {
+    service::parse_declaration(attr, item)
+}
+
 #[proc_macro_attribute]
 pub fn asset_dir(attr: TokenStream, item: TokenStream) -> TokenStream {
     assets::parse_asset_dir(attr, item)

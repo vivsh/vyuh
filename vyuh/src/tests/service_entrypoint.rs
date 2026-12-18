@@ -1,4 +1,4 @@
-use super::{Service, ServiceError, ServiceInstance};
+use super::{Service, ServiceError};
 use crate::{Site, SiteConf, SiteError, bundles, callables::CallError};
 
 struct Unavailable;
@@ -9,7 +9,7 @@ impl Service for Unavailable {}
 #[tokio::test]
 async fn run_propagates_factory_error() {
     let factory = || async {
-        Err::<ServiceInstance<Unavailable>, _>(ServiceError::CallError(CallError::InvalidArgument(
+        Err::<Unavailable, _>(ServiceError::CallError(CallError::InvalidArgument(
             "invalid service configuration".into(),
         )))
     };

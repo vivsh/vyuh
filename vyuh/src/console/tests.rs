@@ -13,7 +13,7 @@ use crate::{
     emitters::{CronConf, EmitterExecutor},
     logging::{LogRule, LogSink, LoggingConf, Rotation},
     routes::{Json, Methods, RouteConf},
-    services::{Service, ServiceInstance},
+    services::Service,
     testing::TestSite,
 };
 
@@ -114,8 +114,8 @@ struct ConsoleService;
 
 impl Service for ConsoleService {}
 
-async fn console_test_service() -> ServiceInstance<ConsoleService> {
-    ConsoleService.into()
+async fn console_test_service() -> ConsoleService {
+    ConsoleService
 }
 
 fn app_bundle() -> crate::bundles::Bundle {
@@ -781,6 +781,9 @@ fn console_access_has_no_global_runtime_state() {
 #[cfg(feature = "cors")]
 #[path = "tests/web.rs"]
 mod web;
+
+#[path = "tests/service_inspection.rs"]
+mod service_inspection;
 
 /// Verifies task lists omit results while detail inspection exposes the result field.
 #[tokio::test]

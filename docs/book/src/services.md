@@ -31,9 +31,9 @@ once with the site. Do not use `Data<T>` for services; handlers should extract
 
 The main public pieces are:
 
-- `#[bundles::service]` for ergonomic service registration.
+- `#[services::service]` for declaring a service type, optionally exposing facades.
+- `#[bundles::service]` for registering a service constructor.
 - `bundles::service(handler)` for direct registration.
-- `ServiceInstance<T>` for returning a built service from a constructor.
 - `Service` for optional facade exposure and worker registration.
 - `ServiceRef<T>` and `Site::service<T>()` for using services.
 - `ServiceRunner` for service-owned background workers.
@@ -44,24 +44,20 @@ starts; its registered workers start only when Vyuh serves the site.
 
 ## Registration
 
-Service constructors return `ServiceInstance<T>` or
-`Result<ServiceInstance<T>, ServiceError>`. Existing constructors with a declared
-`ServiceInstance<T>` return type need no changes:
+Service constructors return an owned service `T` or `Result<T, ServiceError>`.
+The type declaration and constructor registration are separate:
 
 ```rust
 use vyuh::prelude::*;
-use vyuh::services::ServiceInstance;
-
 #[derive(Default)]
+#[services::service]
 struct Counter {
     value: std::sync::atomic::AtomicUsize,
 }
 
-impl vyuh::services::Service for Counter {}
-
 #[bundles::service]
-async fn counter() -> ServiceInstance<Counter> {
-    Counter::default().into()
+async fn counter() -> Counter {
+    Counter::default()
 }
 
 let bundle = bundles::bundle! {
@@ -69,10 +65,24 @@ let bundle = bundles::bundle! {
 };
 ```
 
-The direct API is equivalent:
+The attributes are optional. The declaration generates an empty `Service`
+implementation, and the factory attribute registers the same constructor
+as the direct API:
 
 ```rust
 use vyuh::prelude::*;
+use vyuh::services::Service;
+
+#[derive(Default)]
+struct Counter {
+    value: std::sync::atomic::AtomicUsize,
+}
+
+impl Service for Counter {}
+
+async fn counter() -> Counter {
+    Counter::default()
+}
 
 let bundle = bundles::bundle([bundles::service(counter)]);
 ```
@@ -80,16 +90,22 @@ let bundle = bundles::bundle([bundles::service(counter)]);
 Only one service can be registered for a concrete service type. Duplicate
 registrations fail site build.
 
-Inline closures must make their output type clear. With both fallible and
-infallible outputs accepted, a bare `.into()` may no longer infer its target:
+Inline closures can return the service directly:
 
 ```rust
 let bundle = bundles::bundle([bundles::service(|| async {
-    ServiceInstance(Counter::default())
+    Counter::default()
 })]);
 ```
 
-Named factories with declared return types retain their existing inference.
+Return the owned value, not an `Arc<T>` or `ServiceRef<T>`; Vyuh takes
+exclusive ownership during initialization.
+
+When upgrading, replace the old `ServiceInstance<T>` return type with `T`
+and remove the corresponding `.into()` or wrapper construction. A service
+type now has callable return metadata supplied by the framework
+(`ReturnPart::Empty`). If a service also implemented custom `IntoReturnPart`,
+move that response metadata to a separate response type.
 
 ## Construction
 
@@ -99,16 +115,13 @@ Constructors run while the site is being built. They can extract
 ```rust
 use vyuh::prelude::*;
 use vyuh::db::DbPool;
-use vyuh::services::ServiceInstance;
-
+#[services::service]
 struct SearchIndex {
     db: DbPool,
 }
 
-impl vyuh::services::Service for SearchIndex {}
-
-async fn search_index(db: DbPool) -> ServiceInstance<SearchIndex> {
-    SearchIndex { db }.into()
+async fn search_index(db: DbPool) -> SearchIndex {
+    SearchIndex { db }
 }
 ```
 
@@ -121,9 +134,10 @@ Return `Result` when initialization can fail. Both the macro and direct API
 accept the same factory:
 
 ```rust
-use vyuh::{bundles, callables::CallError};
-use vyuh::services::{Service, ServiceError, ServiceInstance};
+use vyuh::{bundles, callables::CallError, services};
+use vyuh::services::ServiceError;
 
+#[services::service]
 struct LocalApp {
     config: String,
 }
@@ -135,14 +149,12 @@ impl LocalApp {
     }
 }
 
-impl Service for LocalApp {}
-
 #[bundles::service]
-async fn local_service() -> Result<ServiceInstance<LocalApp>, ServiceError> {
+async fn local_service() -> Result<LocalApp, ServiceError> {
     let app = LocalApp::build()
         .await
         .map_err(|error| CallError::Other(Box::new(error)))?;
-    Ok(app.into())
+    Ok(app)
 }
 
 let bundle = bundles::bundle! { local_service };
@@ -196,6 +208,27 @@ A service can expose a trait object facade. This lets routes depend on a narrow
 interface instead of the concrete service type:
 
 ```rust
+use vyuh::services;
+
+trait Mailer: Send + Sync {
+    fn send(&self, to: &str);
+}
+
+#[services::service(expose(Mailer))]
+struct SmtpMailer;
+
+impl Mailer for SmtpMailer {
+    fn send(&self, to: &str) {
+        println!("send mail to {to}");
+    }
+}
+```
+
+List multiple facade trait paths as `expose(Mailer, HealthCheck)`. Each
+declared interface must support the same `Arc` coercion as the direct API.
+The declaration above is equivalent to this manual implementation:
+
+```rust
 use std::sync::Arc;
 use vyuh::services::{Service, ServiceError, ServiceExposer};
 
@@ -220,6 +253,9 @@ impl Service for SmtpMailer {
 
 Consumers can then request `ServiceRef<dyn Mailer>` or
 `site.service::<dyn Mailer>()`. Duplicate exposed facade types fail site build.
+Each facade shares the same concrete service allocation. Use a manual
+`impl Service` instead of the declaration attribute when custom exposure or
+worker registration is needed.
 
 ## Workers
 
@@ -228,7 +264,8 @@ Services may register background workers from `Service::run`:
 ```rust
 use vyuh::prelude::*;
 use vyuh::services::{Service, ServiceError, ServiceRunner};
-
+// Declare SearchIndex without the service attribute when implementing Service manually.
+# struct SearchIndex;
 impl Service for SearchIndex {
     fn run(&mut self, runner: &mut ServiceRunner) -> Result<(), ServiceError> {
         runner.run("search-index-refresh", |site: Site| async move {
@@ -253,6 +290,9 @@ workers are simple Tokio tasks spawned once when `serve` starts. If a worker
 returns `Err`, Vyuh logs the error and the worker stops. Vyuh does not restart
 service workers automatically; long-running workers should own their loop and
 listen for shutdown.
+
+The console continues to report the concrete service type, exposed facades,
+worker names and current lifecycle statuses for both declaration styles.
 
 ## Examples
 

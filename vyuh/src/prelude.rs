@@ -50,6 +50,7 @@ pub use crate::tasks::{
 
 // ── Services ─────────────────────────────────────────────────────────────────
 
+pub use crate::services;
 pub use crate::services::ServiceRef;
 
 // ── Channels ─────────────────────────────────────────────────────────────────
