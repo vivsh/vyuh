@@ -125,6 +125,12 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Check the minimal backend
         run: cargo check -p vyuh --no-default-features --features ${{ matrix.backend }}
+      - name: Test database derives through the Vyuh facade
+        if: matrix.backend == 'postgres'
+        run: cargo test -p vyuh-macros --test db_facade
+      - name: Test SQLite database builders
+        if: matrix.backend == 'sqlite'
+        run: cargo test -p vyuh --no-default-features --features sqlite --test db_builders
       - name: Check the backend with migrations
         run: cargo check -p vyuh --no-default-features --features ${{ matrix.backend }},migrations
       - name: Check the backend with OAuth issuance

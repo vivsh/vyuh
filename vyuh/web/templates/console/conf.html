@@ -46,6 +46,9 @@
         <div><dt>URL</dt><dd>{{ conf.database.url }}</dd></div>
         <div><dt>Pool</dt><dd>{{ conf.database.min_connections }} min / {{ conf.database.max_connections }} max</dd></div>
         <div><dt>Lazy Connect</dt><dd>{{ conf.database.lazy }}</dd></div>
+        <div><dt>Acquire Timeout</dt><dd>{% if conf.database.acquire_timeout_ms is not none %}{{ conf.database.acquire_timeout_ms }} ms{% else %}not set{% endif %}</dd></div>
+        <div><dt>Idle Timeout</dt><dd>{% if conf.database.idle_timeout_ms is not none %}{{ conf.database.idle_timeout_ms }} ms{% else %}not set{% endif %}</dd></div>
+        <div><dt>Max Lifetime</dt><dd>{% if conf.database.max_lifetime_ms is not none %}{{ conf.database.max_lifetime_ms }} ms{% else %}not set{% endif %}</dd></div>
       </dl>
     </article>
     <article id="auth-conf" class="vyuh-console-card">

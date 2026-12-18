@@ -31,7 +31,7 @@ the `postgres` feature.
 The main public pieces are:
 
 - `DbConf` and `DbPool` for SQLx pool setup.
-- `DBSession` for code that can run against either a pool or transaction.
+- `DbSession` for code that can run against either a pool or transaction.
 - `routes::Page<T>` for Mool's canonical paginated query result envelope.
 - `db::from(&Model::table())` for source-only typed queries.
 - `db::query(sql)` for raw SQL with Vyuh named placeholders.
@@ -41,10 +41,9 @@ The main public pieces are:
 - `DbError` for database error normalization into framework errors and HTTP
   responses.
 
-Typed queries intentionally stay close to SQL while avoiding stringly query
-composition. A source provides typed columns, records describe row/value shapes,
-and terminal methods execute one SQL statement. Use raw SQL when a query is more
-naturally expressed by hand.
+Typed queries use source columns and records to describe inputs and results.
+Most operations execute one SQL statement. Pagination runs a count and a
+slice, and large batch writes can split across statements.
 
 For HTTP pagination, resolve `routes::PageParams` and return the result of a
 Mool `.page(...)` query as `Json<routes::Page<T>>`. `PageParams` is request
@@ -74,7 +73,7 @@ let total: i64 = row.try_get("total")?;
 Use direct SQLx for complex joins, backend-specific SQL, SQLx macros, streaming,
 custom JSON aggregation, and queries where the builder would hide more than it
 helps. Use Vyuh typed queries when you want source-bound columns, typed
-`Record` structs, and code that can run against `DBSession`
+`Record` structs, and code that can run against `DbSession`
 implementations such as `DbPool`, transactions, or mocks.
 
 ## Backend Features
@@ -113,22 +112,37 @@ Compile-time checks reject builds with multiple backend features.
 with pool settings in the query string:
 
 ```rust
-use vyuh::db::{DbConf, DbPool};
+use vyuh::{SiteConf, db::DbConf};
 
-# async fn build_pool() -> Result<(), vyuh::db::DbError> {
-let conf = DbConf::from_url("postgres://localhost/app?max=20&min=2&lazy=true")?;
-let pool = DbPool::from_conf(&conf).await?;
-# Ok(())
+# fn configure() -> Result<SiteConf, vyuh::db::DbError> {
+let mut conf = DbConf::from_url(
+    "postgres://localhost/app?max=20&min=2&lazy=true&acquire_ms=5000",
+)?;
+conf.idle_timeout_ms = Some(300_000);
+conf.max_lifetime_ms = Some(1_800_000);
+let site_conf = SiteConf::default().database(conf);
+# Ok(site_conf)
 # }
 ```
 
-The supported URL options are:
+| Pool URL option | `DbConf` field | Controls |
+| --- | --- | --- |
+| `min` | `min_connections` | Minimum pool size |
+| `max` | `max_connections` | Maximum pool size |
+| `lazy` | `lazy` | Defer the first connection until use |
+| `acquire_ms` | `acquire_timeout_ms` | Wait for a connection |
+| `idle_ms` | `idle_timeout_ms` | Time a pooled connection may sit unused |
+| `lifetime_ms` | `max_lifetime_ms` | Age of a pooled connection |
 
-- `max` - maximum pool connections.
-- `min` - minimum pool connections.
-- `lazy` - whether SQLx should connect lazily.
+Use positive milliseconds for durations. Zero is invalid. Omit a duration to
+retain the SQLx default. These settings do not limit query execution or
+database lock waits.
+`DbConf::from_url` extracts pool options from the driver URL. An explicit
+duration field takes precedence over a valid option still present in `DbConf.url`.
 
-`Site::db()` returns the site-scoped `DbPool`.
+`Site::db()` returns the site-scoped pool. An existing
+pool supplied to `Site::test` retains its own settings. When upgrading an
+exhaustive `DbConf` literal, add the three fields or use `..Default::default()`.
 
 ## Models And Derives
 
@@ -194,7 +208,7 @@ returns a table source, and that source exposes its columns directly:
 ```rust
 use vyuh::prelude::*;
 
-# async fn load<S: db::DBSession>(session: &mut S) -> Result<(), db::DbError> {
+# async fn load<S: db::DbSession>(session: &mut S) -> Result<(), db::DbError> {
 # #[derive(Debug, Clone, db::Model)]
 # #[table(name = "notes")]
 # struct Note { id: i64, title: String, done: bool }
@@ -259,7 +273,7 @@ struct PostFilter {
     ids: Vec<i64>,
 }
 
-# async fn load<S: db::DBSession>(
+# async fn load<S: db::DbSession>(
 #     session: &mut S,
 #     filter: PostFilter,
 # ) -> Result<Vec<Post>, db::DbError> {
@@ -296,7 +310,7 @@ struct NotePatch {
     done: bool,
 }
 
-# async fn save<S: db::DBSession>(session: &mut S, id: i64) -> Result<(), db::DbError> {
+# async fn save<S: db::DbSession>(session: &mut S, id: i64) -> Result<(), db::DbError> {
 let table = Note::table();
 let id_var = db::var::<i64>().named("id");
 
@@ -314,15 +328,46 @@ Other write terminals are:
 
 - `insert(&record)`
 - `delete()`
-- `batch_insert(&records)`
-- `batch_upsert(&records, [conflict_column])`
+- `insert_many(&records)`
+- `upsert_many(&records, &table.id)`
 
 `update(...)` and `delete()` intentionally require at least one `filter(...)`.
 Vyuh does not render unfiltered update/delete statements through typed queries;
 use raw SQL only when a whole-table mutation is deliberate and reviewed.
 
-Each terminal returns an executable. Call `.plan(dialect)` to inspect the SQL or
-`.exec(session).await` to run it.
+Call `.plan()` to inspect a single statement, `.plans()` to inspect a batch,
+or `.exec(session).await` to run a write.
+
+On PostgreSQL and SQLite, `.update_if(...)` controls whether a conflicting
+row is updated. For example, accept only a newer report revision:
+
+```rust
+use vyuh::prelude::*;
+
+#[derive(db::Model)]
+#[table(name = "reports")]
+struct Report {
+    #[column(primary_key)]
+    id: i64,
+    revision: i64,
+    title: String,
+}
+
+async fn save(pool: &mut db::DbPool, incoming: &[Report]) -> Result<u64, db::DbError> {
+    let reports = Report::table();
+    db::from(&reports)
+        .upsert_many(incoming, &reports.id)
+        .update_if(reports.revision.lt(db::excluded(&reports.revision)))
+        .exec(pool)
+        .await
+}
+```
+
+`db::excluded` refers to the proposed value inside the guard. New keys still
+insert. A false or SQL-null guard skips the update and contributes neither an
+affected row nor a `RETURNING` row. PostgreSQL can still lock the conflicting
+row. Repeated guards combine with `AND`; `.update_only(...)` chooses which
+columns change. The guard also works with PostgreSQL `.using_unnest()`.
 
 Simple writes pass a record directly. When a write needs computed values, call
 `set(...)` after the write terminal:
@@ -339,7 +384,7 @@ struct NotePatch {
     title: String,
 }
 
-# async fn save<S: db::DBSession>(session: &mut S, id: i64) -> Result<(), db::DbError> {
+# async fn save<S: db::DbSession>(session: &mut S, id: i64) -> Result<(), db::DbError> {
 let notes = Note::table();
 let id_var = db::var::<i64>().named("id");
 let patch = NotePatch {
@@ -386,7 +431,7 @@ use vyuh::{db::backend::ReturningExt, prelude::*};
 # #[derive(Debug, Clone, db::Record)]
 # #[table(name = "notes")]
 # struct NewNote { title: String, done: bool }
-# async fn save<S: db::DBSession>(session: &mut S) -> Result<(), db::DbError> {
+# async fn save<S: db::DbSession>(session: &mut S) -> Result<(), db::DbError> {
 let id_hint = db::var::<i64>().named("id_hint");
 let title = db::var::<String>().named("title");
 let out = db::out::<Note>();
@@ -407,7 +452,7 @@ let note = db::from(Note::table())
 # }
 ```
 
-Use `plan(dialect)` when you need offline SQL planning without executing:
+Use `plan()` when you need offline SQL planning without executing:
 
 ```rust
 use vyuh::prelude::*;
@@ -419,7 +464,7 @@ let table = Note::table();
 let plan = db::from(&table)
     .filter(table.done.eq(db::val(false)))
     .all::<Note>()
-    .plan(db::queries::Dialect::Postgres)?;
+    .plan()?;
 # let _ = plan;
 # Ok::<(), db::QueryError>(())
 ```
@@ -479,7 +524,7 @@ Selecting `PostWithAuthor` generates a join from `posts` to `users`:
 ```rust
 use vyuh::prelude::*;
 
-# async fn load<S: db::DBSession>(session: &mut S) -> Result<(), db::DbError> {
+# async fn load<S: db::DbSession>(session: &mut S) -> Result<(), db::DbError> {
 # #[derive(Debug, Clone, db::Model)]
 # #[table(name = "posts")]
 # struct Post { id: i64, user_id: i64, title: String }
@@ -650,7 +695,7 @@ Choose the terminal projection that matches the page or API response:
 ```rust
 use vyuh::prelude::*;
 
-# async fn load<S: db::DBSession>(session: &mut S) -> Result<(), db::DbError> {
+# async fn load<S: db::DbSession>(session: &mut S) -> Result<(), db::DbError> {
 # #[derive(Debug, Clone, db::Model)]
 # #[table(name = "users")]
 # struct User { id: i64, email: String }
@@ -723,7 +768,7 @@ The terminal projection still decides the output record:
 ```rust
 use vyuh::prelude::*;
 
-# async fn load<S: db::DBSession>(session: &mut S) -> Result<(), db::DbError> {
+# async fn load<S: db::DbSession>(session: &mut S) -> Result<(), db::DbError> {
 # #[derive(Debug, Clone, db::Model)]
 # #[table(name = "comments")]
 # struct Comment { id: i64, post_id: i64 }
@@ -774,7 +819,7 @@ Portable conditional helpers also live under `db::funcs`.
 ```rust
 use vyuh::prelude::*;
 
-# async fn load<S: db::DBSession>(session: &mut S) -> Result<(), db::DbError> {
+# async fn load<S: db::DbSession>(session: &mut S) -> Result<(), db::DbError> {
 # #[derive(Debug, Clone, db::Model)]
 # #[table(name = "posts")]
 # struct Post { id: i64, title: String, published: bool }
@@ -828,6 +873,19 @@ struct Post {
     meta: PostMeta,
 }
 ```
+
+Use `#[column(json)]` on `Option<PostMeta>` for a nullable document. Rust
+`None` writes SQL `NULL`, and SQL `NULL` reads back as `None`. A non-null
+document must deserialize as `PostMeta`. For `Option<db::serde_json::Value>`,
+`Some(db::serde_json::Value::Null)` stores JSON `null`, distinct from SQL
+`NULL`. JSON derives require `serde` in the application dependencies.
+
+**Upgrading to Mool 0.2.17:** Existing JSON `null` documents are not rewritten.
+Audit stored values and `NOT NULL` constraints before switching writers.
+If a legacy JSON `null` meant absence, migrate those rows deliberately.
+Handwritten `db::ManagedRecord::managed_values` implementations must now
+return `Result<BTreeMap<String, db::ManagedValue>, db::ManagedRecordError>`.
+The derive handles this mapping for migration seeds.
 
 JSON query helpers live under `db::funcs::json`:
 
@@ -932,7 +990,7 @@ server version, so older SQLite/MySQL runtimes may still reject the SQL.
 ```rust
 use vyuh::prelude::*;
 
-# async fn load<S: db::DBSession>(session: &mut S) -> Result<(), db::DbError> {
+# async fn load<S: db::DbSession>(session: &mut S) -> Result<(), db::DbError> {
 # #[derive(Debug, Clone, db::Model)]
 # #[table(name = "posts")]
 # struct Post { id: i64, author_id: i64, created_at: chrono::DateTime<chrono::Utc> }
@@ -1038,7 +1096,7 @@ explicitly when using a source in an `IN (...)` predicate:
 ```rust
 use vyuh::prelude::*;
 
-# async fn load<S: db::DBSession>(session: &mut S) -> Result<(), db::DbError> {
+# async fn load<S: db::DbSession>(session: &mut S) -> Result<(), db::DbError> {
 # #[derive(Debug, Clone, db::Model)]
 # #[table(name = "posts")]
 # struct Post { id: i64, title: String }
@@ -1074,7 +1132,7 @@ Tables can be picked directly when the unfiltered source is enough:
 ```rust
 use vyuh::prelude::*;
 
-# async fn load<S: db::DBSession>(session: &mut S) -> Result<(), db::DbError> {
+# async fn load<S: db::DbSession>(session: &mut S) -> Result<(), db::DbError> {
 # #[derive(Debug, Clone, db::Model)]
 # #[table(name = "posts")]
 # struct Post { id: i64, author_id: i64, title: String }
@@ -1105,7 +1163,7 @@ Current CTE/subquery boundaries are intentional:
   but only through an owned executable representation. The CTE must own its bind
   material because it is rendered as part of another statement.
 - Returning `delete` remains executable-only for now. It is observable through
-  `.plan(dialect)` but is not a reusable source.
+  `.plan()` but is not a reusable source.
 - No write operation becomes a plain subquery. Data-modifying writes are
   statement-level CTEs in dialects that support them, not derived table
   expressions.
@@ -1118,7 +1176,7 @@ Typed read executables with the same projection type can be combined with
 ```rust
 use vyuh::prelude::*;
 
-# async fn load<S: db::DBSession>(session: &mut S) -> Result<(), db::DbError> {
+# async fn load<S: db::DbSession>(session: &mut S) -> Result<(), db::DbError> {
 # #[derive(Debug, Clone, db::Model)]
 # #[table(name = "posts")]
 # struct Post { id: i64, title: String, published: bool }
@@ -1186,7 +1244,7 @@ let posts = Post::table();
 let plan = db::from(&posts)
     .filter(db::funcs::func(Unaccent, (&posts.title,)).eq(db::val("release".to_string())))
     .all::<Post>()
-    .plan(db::queries::Dialect::Postgres)?;
+    .plan()?;
 # let _ = plan;
 # Ok(())
 # }
@@ -1214,7 +1272,7 @@ let posts = Post::table();
 let plan = db::from(&posts)
     .filter(db::funcs::postgres::unaccent(&posts.title).eq(db::val("release".to_string())))
     .all::<Post>()
-    .plan(db::queries::Dialect::Postgres)?;
+    .plan()?;
 # let _ = plan;
 # Ok::<(), db::QueryError>(())
 ```
@@ -1271,7 +1329,7 @@ placeholders and typed fetch methods are still useful:
 ```rust
 use vyuh::prelude::*;
 
-# async fn count<S: db::DBSession>(session: &mut S) -> Result<i64, db::DbError> {
+# async fn count<S: db::DbSession>(session: &mut S) -> Result<i64, db::DbError> {
 let total = db::query("SELECT COUNT(*) FROM notes WHERE done = :done")
     .bind("done", false)
     .scalar::<i64>(session)
@@ -1286,12 +1344,12 @@ execution time. Missing placeholders return a `QueryError`.
 ## Direct Statements
 
 Use `Statement` when hand-written SQL is clearer than a builder but you still
-want to execute through the `DBSession` abstraction:
+want to execute through the `DbSession` abstraction:
 
 ```rust
 use vyuh::prelude::*;
 
-# async fn count<S: db::DBSession>(session: &mut S) -> Result<i64, db::DbError> {
+# async fn count<S: db::DbSession>(session: &mut S) -> Result<i64, db::DbError> {
 let total: i64 = session
     .fetch_scalar(db::Statement::from_str("SELECT COUNT(*) FROM notes WHERE done = $1").bind(false))
     .await?;
@@ -1304,7 +1362,7 @@ database driver's syntax, not Vyuh's named-placeholder syntax.
 
 ## Sessions And Transactions
 
-Query code should usually accept `impl DBSession`. That lets the same function
+Query code should usually accept `impl DbSession`. That lets the same function
 run against a `DbPool`, a transaction, or the mock DB session used in tests.
 
 ```rust
@@ -1316,7 +1374,7 @@ use vyuh::prelude::*;
 # #[derive(Debug, db::Model)]
 # #[table(name = "todos")]
 # struct Todo { id: i64, title: String }
-async fn create_todo<S: db::DBSession>(session: &mut S, title: String) -> Result<u64, db::DbError> {
+async fn create_todo<S: db::DbSession>(session: &mut S, title: String) -> Result<u64, db::DbError> {
     db::from(&Todo::table())
         .insert(&NewTodo { title })
         .exec(session)
@@ -1324,19 +1382,19 @@ async fn create_todo<S: db::DBSession>(session: &mut S, title: String) -> Result
 }
 ```
 
-Transactions are started from `DbPool::begin()` and implement `DBSession`.
+Transactions are started from `DbPool::begin()` and implement `DbSession`.
 
 ## Mock Sessions
 
-`vyuh::db::mock::MockDBSession` records SQL and returns planned responses. It is
+`vyuh::db::mock::MockDbSession` records SQL and returns planned responses. It is
 useful for testing query construction without a live database.
 
 ```rust
 use vyuh::prelude::*;
-use vyuh::db::mock::MockDBSession;
+use vyuh::db::mock::MockDbSession;
 
 # async fn test_query() -> Result<(), db::DbError> {
-let mut db = MockDBSession::new();
+let mut db = MockDbSession::new();
 db.plan_execute_ok("INSERT INTO notes", 1);
 
 # #[derive(Debug, Clone, db::Model)]

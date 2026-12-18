@@ -80,3 +80,59 @@ fn assert_sort_key<T: db::SortKey>() {}
 fn assert_sql_enum<T: db::SqlEnum>() {}
 
 fn assert_schema<T: JsonSchema>() {}
+
+#[derive(db::Model, db::ManagedRecord)]
+#[table(name = "reports")]
+struct Report {
+    #[column(primary_key)]
+    id: i64,
+    revision: i64,
+    #[column(json)]
+    metadata: Option<db::serde_json::Value>,
+}
+
+/// The macro consumer has no direct Mool, Gaman, SQLx or serde_json dependency.
+#[test]
+fn managed_json_nulls() -> Result<(), db::ManagedRecordError> {
+    let values = |metadata| {
+        db::ManagedRecord::managed_values(&Report {
+            id: 1,
+            revision: 1,
+            metadata,
+        })
+    };
+    let absent = values(None)?;
+    assert!(
+        absent
+            .get("metadata")
+            .is_some_and(db::ManagedValue::is_null)
+    );
+    let document = values(Some(db::serde_json::Value::Null))?;
+    assert_eq!(
+        document.get("metadata"),
+        Some(&db::ManagedValue::json_null())
+    );
+    Ok(())
+}
+
+/// The PostgreSQL conflict predicate resolves both column identities through Vyuh.
+#[test]
+fn guarded_upsert() -> Result<(), db::QueryError> {
+    use vyuh::db::Model as _;
+    let reports = Report::table();
+    let row = Report {
+        id: 1,
+        revision: 2,
+        metadata: None,
+    };
+    let plan = db::from(&reports)
+        .upsert_many(&[row], &reports.id)
+        .update_if(reports.revision.lt(db::excluded(&reports.revision)))
+        .single_statement()
+        .plan()?;
+    assert!(
+        plan.sql
+            .contains("WHERE (reports.revision < EXCLUDED.revision)")
+    );
+    Ok(())
+}

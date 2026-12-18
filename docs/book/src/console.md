@@ -298,6 +298,13 @@ site host/port, project directory, timezone, selected database backend, console
 settings, task and emitter limits, upload limits, channel limits, HTTP
 middleware flags, and logging sink mode/path.
 
+The Database card shows the configured pool acquisition timeout, idle timeout
+and maximum connection lifetime in milliseconds. The JSON fields are
+`database.acquire_timeout_ms`, `database.idle_timeout_ms` and
+`database.max_lifetime_ms`. An unset field appears as `null` in JSON and
+“not set” on the page. The console reports [DbConf fields](db.md#configuration),
+not live pool measurements or inferred driver defaults.
+
 Sensitive values are omitted or redacted. Console config does not expose env
 vars, secret values, JWT key material, API key values, cookie values, or full
 database URLs.

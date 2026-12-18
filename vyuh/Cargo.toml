@@ -1,6 +1,6 @@
 [package]
 name = "vyuh"
-version = "0.2.46"
+version = "0.2.47"
 edition = "2024"
 rust-version.workspace = true
 license = "MIT"
@@ -31,7 +31,7 @@ pravah = ["dep:pravah", "dep:rath-rs"]
 
 [dependencies]
 async-trait = { version = "0.1", optional = true }
-object_store = { version = "0.13.1", optional = true, default-features = false, features = ["aws", "tls-webpki-roots"] }
+object_store = { version = "0.14.2", optional = true, default-features = false, features = ["aws"] }
 cap-std = "3.4"
 cap-primitives = "3.4"
 unicode-normalization = "0.1"
@@ -87,8 +87,8 @@ http-serde = "2.1.1"
 serde_urlencoded = "0.7"
 rust-silos = { version = "^0.3.2" }
 
-vyuh-macros = { path = "../vyuh-macros", version = "0.2.46" }
-db_core = { package = "mool", version = "0.2.16" }
+vyuh-macros = { path = "../vyuh-macros", version = "0.2.47" }
+db_core = { package = "mool", version = "0.2.17" }
 once_cell = { version = "1.21.3", features = ["parking_lot"] }
 axum-test = "17.3.0"
 notify = "^8.1"

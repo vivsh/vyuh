@@ -113,8 +113,8 @@ as `/static`, or accepts an absolute CDN URL such as
 `SiteConf::validate()` checks required fields and path readability before the
 site is built.
 
-With no database backend feature enabled, `SiteConf::default()` uses a shared
-in-memory SQLite database URL and tasks use `MemoryTaskStore`. This is intended
+With no database backend feature enabled, `SiteConf::default()` has no active
+database pool and tasks use `MemoryTaskStore`. This is intended
 for quick starts, docs, local experiments, and tests. Production applications
 should enable exactly one backend feature (`postgres`, `mysql`, or `sqlite`) and
 configure a durable database.
@@ -135,6 +135,10 @@ let conf = vyuh::SiteConf::from_env_with_files()?;
 `.env.prod` depending on the build mode. Environment variables currently patch
 common deployment fields such as `DATABASE_URL`, `SMTP_URL`, `SECRET_KEY`,
 `HOST`, `PORT`, `TZ`, and `LOG_INIT`.
+
+When present, `DATABASE_URL` replaces the entire database configuration
+during `with_env()`. Put [pool settings](db.md#configuration) in that URL,
+or set the corresponding fields after loading the environment.
 
 ## Lifecycle
 

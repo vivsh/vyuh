@@ -320,7 +320,8 @@ credential_env_prefix = "REPORTS_"
 For a default cloud store, set `uploads.s3.bucket`,
 `uploads.s3.region` and optionally `endpoint` and `prefix`. R2 uses region
 `auto` and the account's HTTPS S3 API endpoint. Supply deployment credentials
-through the AWS credential environment or workload identity. For private
+through the AWS credential environment or workload identity. The cloud SDK
+validates HTTPS certificates using the platform trust store. For private
 objects set `uploads.base_url` to null and link to the authorized route.
 The same handler streams through Vyuh. Upstream ranged GETs use a HEAD to
 pin the bytes to the observed object version or ETag. Configure the bucket's

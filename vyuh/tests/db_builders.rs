@@ -60,6 +60,83 @@ struct AuditLog {
     message: String,
 }
 
+/// Check that site assembly forwards parsed and explicitly overridden settings to SQLx.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn site_pool_durations() -> Result<(), vyuh::SiteError> {
+    use std::time::Duration;
+
+    let mut database = db::DbConf::from_url(
+        "sqlite::memory:?max=1&acquire_ms=2500&idle_ms=30000&lifetime_ms=90000",
+    )?;
+    database.idle_timeout_ms = Some(45_000);
+    let conf = SiteConf::default().log_init(false).database(database);
+    let site = Site::build(conf, bundles::bundle! {}).await?;
+    let pool = site.db();
+    let options = pool.as_sqlx().options();
+    assert_eq!(options.get_acquire_timeout(), Duration::from_millis(2500));
+    assert_eq!(options.get_idle_timeout(), Some(Duration::from_secs(45)));
+    assert_eq!(options.get_max_lifetime(), Some(Duration::from_secs(90)));
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[derive(Debug, PartialEq, db::Model)]
+#[table(name = "reports")]
+struct Report {
+    #[column(primary_key)]
+    id: i64,
+    revision: i64,
+    #[column(json)]
+    metadata: Option<serde_json::Value>,
+}
+
+/// Exercise actual SQLite bindings and decoding, including a stale upsert that must not clear JSON.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn guarded_json_writes() -> Result<(), db::DbError> {
+    use db::DbSession as _;
+    use serde_json::Value;
+
+    let conf = db::DbConf::from_url("sqlite::memory:?max=1&acquire_ms=5000")?;
+    let mut pool = db::DbPool::from_conf(&conf).await?;
+    pool.execute(db::Statement::raw(
+        "CREATE TABLE reports (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, metadata JSON)",
+    ))
+    .await?;
+    let reports = Report::table();
+    let report = |revision, metadata| Report {
+        id: 1,
+        revision,
+        metadata,
+    };
+    db::from(&reports)
+        .insert(&report(1, None))
+        .exec(&mut pool)
+        .await?;
+    let absent = db::from(&reports)
+        .filter(reports.metadata.is_null())
+        .one::<Report>()
+        .exec(&mut pool)
+        .await?;
+    assert_eq!(absent, report(1, None));
+    for (row, expected) in [
+        (report(2, Some(Value::Null)), 1),
+        (report(1, None), 0),
+        (report(2, None), 0),
+    ] {
+        let changed = db::from(&reports)
+            .upsert_many(&[row], &reports.id)
+            .update_if(reports.revision.lt(db::excluded(&reports.revision)))
+            .exec(&mut pool)
+            .await?;
+        assert_eq!(changed, expected);
+    }
+    let stored = db::from(&reports).one::<Report>().exec(&mut pool).await?;
+    assert_eq!(stored, report(2, Some(Value::Null)));
+    Ok(())
+}
+
 #[test]
 fn model_derive_exposes_gaman_compatible_metadata() {
     assert_eq!(<Account as db::Record>::record_table_name(), "accounts");

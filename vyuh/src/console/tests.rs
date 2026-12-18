@@ -723,6 +723,51 @@ fn log_selection_url(page: &str) -> Result<String, String> {
     Ok(format!("/console/logs?selected={}", &remaining[..end]))
 }
 
+/// The page and JSON endpoint report configured durations, not guessed SQLx defaults.
+#[tokio::test]
+async fn console_pool_settings() -> Result<(), String> {
+    let database = crate::db::DbConf {
+        acquire_timeout_ms: Some(1250),
+        idle_timeout_ms: None,
+        max_lifetime_ms: Some(900_000),
+        ..Default::default()
+    };
+    let conf = test_conf()
+        .database(database)
+        .log_init(false)
+        .console(ConsoleConf::default().enabled(true).access(AllowAnonymous));
+    let site = Site::build(conf, app_bundle())
+        .await
+        .map_err(|e| e.to_string())?;
+    let client = TestSite::new(site);
+    let response = client.get("/console/api/conf").send().await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let config: serde_json::Value =
+        serde_json::from_str(&response.text().await).map_err(|e| e.to_string())?;
+    assert_eq!(
+        config.pointer("/database/acquire_timeout_ms"),
+        Some(&1250.into())
+    );
+    assert_eq!(
+        config.pointer("/database/idle_timeout_ms"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(
+        config.pointer("/database/max_lifetime_ms"),
+        Some(&900_000.into())
+    );
+    assert_eq!(config.pointer("/database/url"), Some(&"<redacted>".into()));
+
+    let response = client.get("/console/conf").send().await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = response.text().await;
+    assert!(html.contains("Acquire Timeout</dt><dd>1250 ms"));
+    assert!(html.contains("Idle Timeout</dt><dd>not set"));
+    assert!(html.contains("Max Lifetime</dt><dd>900000 ms"));
+    assert!(html.contains("&lt;redacted&gt;"));
+    Ok(())
+}
+
 /// Verifies console access adds no process-global authentication state.
 #[test]
 fn console_access_has_no_global_runtime_state() {

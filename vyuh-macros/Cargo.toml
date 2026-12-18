@@ -1,6 +1,6 @@
 [package]
 name = "vyuh-macros"
-version = "0.2.46"
+version = "0.2.47"
 edition = "2024"
 rust-version.workspace = true
 license = "MIT"
@@ -21,12 +21,13 @@ syn = { version = "2", features = ["full"] }
 darling = "0.20"
 heck = "0.4"
 cron = "0.12"
-mool-macros-impl = { version = "0.1.10" }
+mool-macros-impl = { version = "0.1.11" }
 rust-silos-macros-impl = "0.1.0"
 
 tokio = {workspace = true}
 
 [dev-dependencies]
+serde.workspace = true
 vyuh = { path = "../vyuh", features = ["postgres", "migrations", "test-support"] }
 schemars = "1"
 trybuild = "1.0"

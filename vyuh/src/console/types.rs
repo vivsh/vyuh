@@ -509,6 +509,9 @@ impl ConfigOut {
                 min_connections: conf.database.min_connections,
                 max_connections: conf.database.max_connections,
                 lazy: conf.database.lazy,
+                acquire_timeout_ms: conf.database.acquire_timeout_ms,
+                idle_timeout_ms: conf.database.idle_timeout_ms,
+                max_lifetime_ms: conf.database.max_lifetime_ms,
                 url: "<redacted>".to_string(),
             },
             auth: AuthConfigOut {
@@ -623,6 +626,12 @@ pub struct DatabaseConfigOut {
     pub min_connections: u32,
     pub max_connections: u32,
     pub lazy: bool,
+    /// Configured pool acquisition deadline in milliseconds, not a query timeout.
+    pub acquire_timeout_ms: Option<u64>,
+    /// Configured idle connection timeout in milliseconds.
+    pub idle_timeout_ms: Option<u64>,
+    /// Configured maximum connection age in milliseconds.
+    pub max_lifetime_ms: Option<u64>,
     pub url: String,
 }
 
