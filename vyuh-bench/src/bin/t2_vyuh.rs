@@ -1,5 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use schemars::JsonSchema;
 use vyuh::{db, db::DbConf, emitters::IterCount, prelude::*};
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -166,7 +167,8 @@ async fn stream(
 ) -> Result<ChannelResponse, Error> {
     let stream = channels
         .user(UserKey::new(topic(id))?)
-        .deliver_if::<LiveEvent, _>(move |event| event.project_id == id);
+        .channel(ChannelKey::new("project-events")?)
+        .deliver_if::<LiveEvent>(move |event| event.project_id == id);
     sub.attach(stream).allow(SSE).await
 }
 
@@ -178,7 +180,8 @@ async fn poll(
 ) -> Result<ChannelResponse, Error> {
     let stream = channels
         .user(UserKey::new(topic(id))?)
-        .deliver_if::<LiveEvent, _>(move |event| event.project_id == id);
+        .channel(ChannelKey::new("project-events")?)
+        .deliver_if::<LiveEvent>(move |event| event.project_id == id);
     sub.attach(stream).allow(POLL).await
 }
 

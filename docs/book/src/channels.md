@@ -89,15 +89,17 @@ struct NoteChanged {
 
 #[bundles::beacon(path = "/live", modes = [ws, sse, poll])]
 fn live() -> Beacon {
-    Beacon::builder()
+    Beacon::new()
         .rule::<NoteChanged>(["notes:read"])
         .debounce::<NoteChanged>(Duration::from_millis(150))
-        .build()
 }
 
 let bundle = bundles::bundle! { live }
     .with_conf(bundles::conf().audience(Audience::new("notes")));
 ```
+
+`Beacon::new()` creates a Beacon directly; its accumulated configuration is
+validated when the endpoint is registered.
 
 `rule::<T>(scopes)` requires every listed scope. `rule_with::<T>(scopes,
 predicate)` adds a typed `Fn(&AuthUser, &T) -> bool` check; it runs before
@@ -142,7 +144,7 @@ Direct `Channels::user(...)` delivery rules are scoped by `(UserKey, ChannelKey)
 
 - `ChannelKey` is an application-owned stable logical name, not a connection or cursor id.
 - `deliver::<T>()` sends every emitted `T` to that logical channel.
-- `deliver_if::<T>(predicate)` sends only payloads accepted by the predicate.
+- `deliver_if::<T>(predicate)` sends only payloads accepted by the predicate; the predicate type is inferred.
 - Multiple connections for the same user and key share delivery rules and replay.
 - Re-registering one `(UserKey, ChannelKey)` replaces only that key's older rules.
 - Omitting `.channel(...)` fails when the stream is attached; there is no implicit default channel.
@@ -321,8 +323,9 @@ The local subscription runtime keeps recent accepted events in memory. This is
 a short, process-local reconnect convenience, not a delivery guarantee. It is
 not durable and does not deliver across multiple server processes.
 
-Subscribers have bounded queues. Slow clients are disconnected, so signal
-emission does not wait indefinitely on client consumption.
+Subscribers have bounded queues. A full live queue disconnects only that slow
+session, so signal emission does not wait on client consumption. This behavior
+is fixed; there is no slow-subscriber policy to configure.
 
 ## Configuration
 
@@ -341,6 +344,11 @@ let conf = SiteConf::default().channels(ChannelConf {
 Important limits include `retention_events`, `max_message_bytes`,
 `replay_limit`, `subscriber_queue`, `max_channels_per_user`, and
 `long_poll_timeout_ms`.
+
+If upgrading from an earlier API, omit `slow_subscriber_policy` from channel
+configuration, replace `deliver_if::<T, _>` with `deliver_if::<T>`, and replace
+`Beacon::builder()...build()` with `Beacon::new()...`. Delivery behavior is
+unchanged.
 
 ## Future Shared Fanout
 

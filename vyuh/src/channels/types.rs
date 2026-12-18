@@ -14,7 +14,8 @@ use super::fanout::SignalKey;
 /// Runtime configuration for signal-backed channel delivery.
 ///
 /// Retention is bounded per user. Subscriber queues are also bounded so signal
-/// emission cannot block indefinitely on slow clients.
+/// emission never waits for slow clients. A session is disconnected when its
+/// live queue fills.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ChannelConf {
     pub enabled: bool,
@@ -29,7 +30,6 @@ pub struct ChannelConf {
     pub max_message_bytes: usize,
     pub long_poll_timeout_ms: u64,
     pub sse_keepalive_ms: u64,
-    pub slow_subscriber_policy: SlowSubscriberPolicy,
 }
 
 impl Default for ChannelConf {
@@ -43,17 +43,8 @@ impl Default for ChannelConf {
             max_message_bytes: 1024 * 1024,
             long_poll_timeout_ms: 25_000,
             sse_keepalive_ms: 15_000,
-            slow_subscriber_policy: SlowSubscriberPolicy::Disconnect,
         }
     }
-}
-
-/// Policy applied when a live channel cannot keep up with delivery.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum SlowSubscriberPolicy {
-    /// Drop the channel session when its bounded queue fills.
-    Disconnect,
 }
 
 /// Stable application-owned identity for a user's retained channel queue.

@@ -583,7 +583,6 @@ impl ConfigOut {
                 max_message_bytes: conf.channels.max_message_bytes,
                 long_poll_timeout_ms: conf.channels.long_poll_timeout_ms,
                 sse_keepalive_ms: conf.channels.sse_keepalive_ms,
-                slow_subscriber_policy: format!("{:?}", conf.channels.slow_subscriber_policy),
             },
             http: HttpConfigOut {
                 catch_panic_enabled: conf.http.catch_panic.enabled,
@@ -750,7 +749,6 @@ pub struct ChannelConfigOut {
     pub max_message_bytes: usize,
     pub long_poll_timeout_ms: u64,
     pub sse_keepalive_ms: u64,
-    pub slow_subscriber_policy: String,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

@@ -76,7 +76,7 @@ pub enum BeaconError {
 }
 
 /// Typed signal subscription rules for one authenticated live endpoint.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Beacon {
     rules: Vec<BeaconRule>,
     errors: Vec<BeaconError>,
@@ -92,20 +92,10 @@ struct BeaconRule {
     debounce: Option<Duration>,
 }
 
-/// Builder for [`Beacon`] rules.
-pub struct BeaconBuilder {
-    beacon: Beacon,
-}
-
 impl Beacon {
-    /// Starts a declarative signal-subscription builder.
-    pub fn builder() -> BeaconBuilder {
-        BeaconBuilder {
-            beacon: Self {
-                rules: Vec::new(),
-                errors: Vec::new(),
-            },
-        }
+    /// Creates an empty Beacon. Rule configuration is validated at registration.
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Validates static Beacon configuration before route registration.
@@ -160,7 +150,7 @@ impl BeaconRule {
     }
 }
 
-impl BeaconBuilder {
+impl Beacon {
     /// Delivers every signal of type `T` to identities holding all supplied scopes.
     pub fn rule<T>(mut self, scopes: impl IntoIterator<Item = &'static str>) -> Self
     where
@@ -189,34 +179,26 @@ impl BeaconBuilder {
         T: DataValue,
     {
         if window.is_zero() {
-            self.beacon.errors.push(BeaconError::ZeroDebounce);
+            self.errors.push(BeaconError::ZeroDebounce);
             return self;
         }
         let name = std::any::type_name::<T>();
         let Some(rule) = self
-            .beacon
             .rules
             .iter_mut()
             .find(|rule| rule.type_id == TypeId::of::<T>())
         else {
-            self.beacon
-                .errors
+            self.errors
                 .push(BeaconError::UnknownDebounce(name.to_string()));
             return self;
         };
         if rule.debounce.is_some() {
-            self.beacon
-                .errors
+            self.errors
                 .push(BeaconError::DuplicateDebounce(name.to_string()));
         } else {
             rule.debounce = Some(window);
         }
         self
-    }
-
-    /// Completes the accumulated declarative subscription configuration.
-    pub fn build(self) -> Beacon {
-        self.beacon
     }
 
     fn add_rule<T, F>(&mut self, scopes: impl IntoIterator<Item = &'static str>, predicate: F)
@@ -226,9 +208,8 @@ impl BeaconBuilder {
     {
         let type_id = TypeId::of::<T>();
         let type_name = std::any::type_name::<T>();
-        if self.beacon.rules.iter().any(|rule| rule.type_id == type_id) {
-            self.beacon
-                .errors
+        if self.rules.iter().any(|rule| rule.type_id == type_id) {
+            self.errors
                 .push(BeaconError::DuplicateRule(type_name.to_string()));
             return;
         }
@@ -237,7 +218,7 @@ impl BeaconBuilder {
                 .downcast_ref::<T>()
                 .is_some_and(|value| predicate(user, value))
         });
-        self.beacon.rules.push(BeaconRule {
+        self.rules.push(BeaconRule {
             type_id,
             signal_key: super::fanout::SignalKey::from_type_name(type_name),
             scopes: scopes.into_iter().map(Scope::of).collect(),
@@ -259,33 +240,46 @@ mod tests {
 
     /// Verifies Beacon construction reports duplicate rules and invalid debounce declarations.
     #[test]
-    fn builder_accumulates_rule_and_debounce_errors() {
-        let duplicate = Beacon::builder()
+    fn beacon_accumulates_rule_and_debounce_errors() {
+        let duplicate = Beacon::new()
             .rule::<NoteChanged>(["notes:read"])
-            .rule::<NoteChanged>(["notes:read"])
-            .build();
+            .rule::<NoteChanged>(["notes:read"]);
         assert!(matches!(
             duplicate.validate(&BeaconConf::new("live", "/live")),
             Err(BeaconError::DuplicateRule(_))
         ));
 
-        let invalid = Beacon::builder()
-            .debounce::<NoteChanged>(Duration::from_millis(1))
-            .build();
+        let invalid = Beacon::new().debounce::<NoteChanged>(Duration::from_millis(1));
         assert!(matches!(
             invalid.validate(&BeaconConf::new("live", "/live")),
             Err(BeaconError::UnknownDebounce(_))
+        ));
+
+        let zero = Beacon::new()
+            .rule::<NoteChanged>([])
+            .debounce::<NoteChanged>(Duration::ZERO);
+        assert!(matches!(
+            zero.validate(&BeaconConf::new("live", "/live")),
+            Err(BeaconError::ZeroDebounce)
+        ));
+
+        let duplicate = Beacon::new()
+            .rule::<NoteChanged>([])
+            .debounce::<NoteChanged>(Duration::from_millis(1))
+            .debounce::<NoteChanged>(Duration::from_millis(2));
+        assert!(matches!(
+            duplicate.validate(&BeaconConf::new("live", "/live")),
+            Err(BeaconError::DuplicateDebounce(_))
         ));
     }
 
     /// Verifies rules require every scope and invoke their typed predicate before delivery.
     #[test]
     fn rules_apply_all_scopes_and_typed_predicates() {
-        let beacon = Beacon::builder()
+        let beacon = Beacon::new()
             .rule_with::<NoteChanged>(["notes:read", "notes:live"], |user, event| {
                 event.owner == user.subject()
-            })
-            .build();
+            });
         let user = AuthUser::new("42").with_scope(Scope::of("notes:read"));
         let rule = beacon.rules.first();
         assert!(rule.is_some_and(|rule| !user.has_all(&rule.scopes)));
@@ -301,7 +295,7 @@ mod tests {
     /// Verifies an empty transport mask is rejected before bundle route registration.
     #[test]
     fn validation_rejects_empty_transport_modes() {
-        let beacon = Beacon::builder().rule::<NoteChanged>([]).build();
+        let beacon = Beacon::new().rule::<NoteChanged>([]);
         assert!(matches!(
             beacon.validate(&BeaconConf::new("live", "/live").modes(0)),
             Err(BeaconError::EmptyModes)

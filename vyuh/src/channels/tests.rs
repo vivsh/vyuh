@@ -36,7 +36,7 @@ async fn direct_keys_are_policy_and_replay_isolated() -> Result<(), Box<dyn std:
             channels
                 .user(user.clone())
                 .channel(first)
-                .deliver_if::<TestNotice, _>(|event| event.user_id == 42),
+                .deliver_if::<TestNotice>(|event| event.user_id == 42),
             None,
         )
         .await?;
@@ -45,7 +45,7 @@ async fn direct_keys_are_policy_and_replay_isolated() -> Result<(), Box<dyn std:
             channels
                 .user(user.clone())
                 .channel(second.clone())
-                .deliver_if::<TestNotice, _>(|event| event.user_id == 7),
+                .deliver_if::<TestNotice>(|event| event.user_id == 7),
             None,
         )
         .await?;
@@ -60,7 +60,7 @@ async fn direct_keys_are_policy_and_replay_isolated() -> Result<(), Box<dyn std:
             channels
                 .user(user)
                 .channel(second)
-                .deliver_if::<TestNotice, _>(|event| event.user_id == 7),
+                .deliver_if::<TestNotice>(|event| event.user_id == 7),
             None,
         )
         .await?;
@@ -99,7 +99,7 @@ async fn policy_replacement_is_limited_to_one_key() -> Result<(), Box<dyn std::e
             channels
                 .user(user)
                 .channel(first)
-                .deliver_if::<TestNotice, _>(|event| event.user_id == 7),
+                .deliver_if::<TestNotice>(|event| event.user_id == 7),
             None,
         )
         .await?;
@@ -138,6 +138,44 @@ async fn receiver_drop_removes_only_its_session() -> Result<(), Box<dyn std::err
     assert_eq!(runtime.session_count(&user, &key), 1);
     publish(&channels, 42, "remaining").await?;
     assert_eq!(next_text(&mut second).await?, "remaining");
+    Ok(())
+}
+
+/// Verifies a full live queue disconnects just the slow session, without delaying others.
+#[tokio::test]
+async fn full_subscriber_queue_disconnects_only_slow_session() -> Result<(), ChannelError> {
+    let runtime = SubscriptionRuntime::new(
+        ChannelConf {
+            subscriber_queue: 1,
+            ..ChannelConf::default()
+        },
+        BTreeMap::new(),
+    );
+    let channels = Channels::new(runtime.clone());
+    let user = UserKey::new("42")?;
+    let key = ChannelKey::new("events")?;
+    let stream = channels
+        .user(user.clone())
+        .channel(key.clone())
+        .deliver::<TestNotice>();
+    let mut slow = channels.open_stream(stream.clone(), None).await?;
+    let mut fast = channels.open_stream(stream, None).await?;
+
+    publish(&channels, 42, "first").await?;
+    let first = fast.receiver.inner.try_recv().expect("first delivery");
+    assert_eq!(first.data["text"], "first");
+    tokio::time::timeout(Duration::from_secs(1), publish(&channels, 42, "second"))
+        .await
+        .expect("a full subscriber queue must not delay delivery")?;
+    assert_eq!(runtime.session_count(&user, &key), 1);
+    let second = fast.receiver.inner.try_recv().expect("second delivery");
+    assert_eq!(second.data["text"], "second");
+    let queued = slow.receiver.inner.try_recv().expect("queued delivery");
+    assert_eq!(queued.data["text"], "first");
+    assert!(matches!(
+        slow.receiver.inner.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+    ));
     Ok(())
 }
 
@@ -197,7 +235,7 @@ async fn same_key_is_isolated_between_users() -> Result<(), Box<dyn std::error::
             channels
                 .user(UserKey::new("one")?)
                 .channel(key.clone())
-                .deliver_if::<TestNotice, _>(|event| event.user_id == 1),
+                .deliver_if::<TestNotice>(|event| event.user_id == 1),
             None,
         )
         .await?;
@@ -206,7 +244,7 @@ async fn same_key_is_isolated_between_users() -> Result<(), Box<dyn std::error::
             channels
                 .user(UserKey::new("two")?)
                 .channel(key)
-                .deliver_if::<TestNotice, _>(|event| event.user_id == 2),
+                .deliver_if::<TestNotice>(|event| event.user_id == 2),
             None,
         )
         .await?;
@@ -281,7 +319,7 @@ async fn debounce_is_isolated_by_logical_channel() -> Result<(), Box<dyn std::er
             channels
                 .user(UserKey::new("42")?)
                 .channel(ChannelKey::new("two")?)
-                .deliver_if::<TestNotice, _>(|event| event.user_id == 7),
+                .deliver_if::<TestNotice>(|event| event.user_id == 7),
             None,
         )
         .await?;

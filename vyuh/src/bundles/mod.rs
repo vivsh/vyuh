@@ -905,9 +905,7 @@ mod tests {
         #[derive(Clone, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
         struct Notice;
 
-        let beacon = crate::channels::Beacon::builder()
-            .rule::<Notice>(["notices:read"])
-            .build();
+        let beacon = crate::channels::Beacon::new().rule::<Notice>(["notices:read"]);
         let bundle = crate::bundles::bundle([crate::bundles::beacon(
             beacon,
             crate::channels::BeaconConf::new("live", "/live"),
@@ -944,9 +942,7 @@ mod tests {
         struct Notice;
 
         let child = crate::bundles::bundle([crate::bundles::beacon(
-            crate::channels::Beacon::builder()
-                .rule::<Notice>([])
-                .build(),
+            crate::channels::Beacon::new().rule::<Notice>([]),
             crate::channels::BeaconConf::new("live", "/live"),
         )])
         .with_prefix("/api");

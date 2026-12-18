@@ -186,7 +186,8 @@ async fn events(
     let tenant = query.tenant.clone();
     let stream = channels
         .user(UserKey::new(query.tenant.clone())?)
-        .deliver_if::<OrderUpdated, _>(move |event| event.tenant == tenant);
+        .channel(ChannelKey::new("events")?)
+        .deliver_if::<OrderUpdated>(move |event| event.tenant == tenant);
     sub.attach(stream).allow(WS | SSE | POLL).await
 }`,
   },

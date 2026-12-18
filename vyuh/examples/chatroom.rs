@@ -62,7 +62,7 @@ async fn subscribe(
     let stream = channels
         .user(UserKey::new(query.room)?)
         .channel(ChannelKey::new("chatroom")?)
-        .deliver_if::<ChatMessage, _>(move |msg| msg.room == room);
+        .deliver_if::<ChatMessage>(move |msg| msg.room == room);
     sub.attach(stream).allow(WS | SSE | POLL).await
 }
 

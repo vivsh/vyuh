@@ -6,11 +6,11 @@ mod runtime;
 mod transports;
 mod types;
 
-pub use beacon::{Beacon, BeaconBuilder, BeaconConf, BeaconError};
+pub use beacon::{Beacon, BeaconConf, BeaconError};
 pub use transports::{ChannelLongPoll, ChannelResponse, ChannelSse, ChannelWebSocket};
 pub use types::{
     ALL_TRANSPORTS, ChannelConf, ChannelCursor, ChannelError, ChannelEvent, ChannelEventId,
-    ChannelKey, ChannelTransport, POLL, SSE, SlowSubscriberPolicy, UserKey, WS,
+    ChannelKey, ChannelTransport, POLL, SSE, UserKey, WS,
 };
 
 use runtime::ChannelReceiver;
@@ -158,10 +158,9 @@ impl UserStream {
     ///
     /// The predicate runs before serialization and retention. It should be
     /// deterministic and should not perform blocking work.
-    pub fn deliver_if<T, F>(mut self, predicate: F) -> Self
+    pub fn deliver_if<T>(mut self, predicate: impl Fn(&T) -> bool + Send + Sync + 'static) -> Self
     where
         T: DataValue,
-        F: Fn(&T) -> bool + Send + Sync + 'static,
     {
         self.deliveries.push(delivery::<T, _>(predicate));
         self

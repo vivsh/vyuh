@@ -406,7 +406,7 @@ mod tests {
             .channels()
             .user(crate::channels::UserKey::new("42")?)
             .channel(crate::channels::ChannelKey::new("test-events")?)
-            .deliver_if::<TestChannelSignal, _>(|event| event.user_id == 42);
+            .deliver_if::<TestChannelSignal>(|event| event.user_id == 42);
         let mut open = site.channels().open_stream(stream, None).await?;
 
         site.signals().emit(TestChannelSignal { user_id: 42 })?;

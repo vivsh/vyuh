@@ -114,7 +114,7 @@ pub fn route(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```ignore
 /// #[bundles::beacon(path = "/live", modes = [ws, sse])]
 /// fn live() -> Beacon {
-///     Beacon::builder().rule::<NoteChanged>(["notes:read"]).build()
+///     Beacon::new().rule::<NoteChanged>(["notes:read"])
 /// }
 /// ```
 #[proc_macro_attribute]

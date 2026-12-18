@@ -21,10 +21,9 @@ struct NoteChanged {
 
 #[bundles::beacon(path = "/live", modes = [ws, sse, poll])]
 fn live_notes() -> Beacon {
-    Beacon::builder()
+    Beacon::new()
         .rule_with::<NoteChanged>(["notes:read"], |user, note| note.owner == user.subject())
         .debounce::<NoteChanged>(Duration::from_millis(150))
-        .build()
 }
 
 #[bundles::route(path = "/notes/{owner}/{note_id}", method = "POST")]
