@@ -1055,9 +1055,14 @@ outputs are stale and cannot complete, retry, checkpoint, or spawn from that tas
 If terminal completion commits first, cancellation does nothing. Cancelled tasks
 cannot be resumed.
 
-Store errors propagate. An acknowledgement error can occur after the database
-committed; retrying cancellation is safe and idempotent. Successful cancellation
-does **not** acknowledge that an already-running handler has stopped.
+On SQLite, if a concurrent write invalidates the snapshot before commit
+(`SQLITE_BUSY_SNAPSHOT`, 517), Vyuh retries that cancellation batch once in a
+fresh transaction. This applies to `cancel` and each batch in `cancel_tree`,
+not to caller-owned `cancel_tx` transactions. A second failure, any other store
+error or an uncertain commit acknowledgement is returned to the caller.
+An acknowledgement error can occur after the database committed; retrying
+cancellation is safe and idempotent. Successful cancellation does **not**
+acknowledge that an already-running handler has stopped.
 
 A cancelled single child delivers its failure to its suspended `spawn` parent
 atomically; the parent continues through committed input delivery or a later claim. Within `all`, cancellation

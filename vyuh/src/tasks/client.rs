@@ -10,6 +10,7 @@ use super::{
     RegisteredTask, ScheduledTaskWrite, TaskFilter, TaskId, TaskInfo, TaskLane, TaskOptions,
     TaskReceipt, TaskRecord, TaskRegistry, TaskRuntimeError, TaskScheduleConf, TaskStore,
     TaskWrite,
+    store::StoreFailure,
     submission::{
         build_box_write, build_writes, validate_filter, validate_options, validate_payload,
     },
@@ -94,7 +95,8 @@ impl Tasks {
     }
 
     /// Commits terminal cancellation or an idempotent no-op, without interrupting execution.
-    /// Already-claimed work may still run; store errors propagate.
+    /// Already-claimed work may still run. SQLite retries a stale snapshot once
+    /// before commit; other store errors propagate.
     /// A commit acknowledgement error may follow persistence; retrying is idempotent.
     pub async fn cancel(&self, id: TaskId) -> Result<(), TaskRuntimeError> {
         self.client.cancel(id).await
@@ -329,6 +331,26 @@ impl Tasks {
     }
 }
 
+/// A stale WAL snapshot cannot become writable. Retry the entire cancellation
+/// batch in a fresh transaction, never an uncertain commit or a second failure.
+#[cfg(feature = "sqlite")]
+pub(super) async fn sqlite_cancel<T, F>(
+    store: &impl TaskStore,
+    mut commit: impl FnMut() -> F,
+) -> Result<T, StoreFailure<T>>
+where
+    F: Future<Output = Result<T, StoreFailure<T>>>,
+{
+    match commit().await {
+        Err(StoreFailure::BeforeCommit(TaskRuntimeError::StoreError(error)))
+            if store.retryable_conflict(&error) =>
+        {
+            commit().await
+        }
+        other => other,
+    }
+}
+
 impl<S: TaskStore + Send + Sync + 'static> TaskClient<S> {
     /// Discovers afresh after every page: a child created during cancellation can sort
     /// before every previously seen ID. There is deliberately no retained scan cursor.
@@ -378,14 +400,13 @@ impl<S: TaskStore + Send + Sync + 'static> TaskClient<S> {
         &self,
         commits: &[super::TaskCommit],
     ) -> Result<(), TaskRuntimeError> {
-        self.store
-            .commit_tasks(commits)
-            .await
-            .map(|_| ())
-            .map_err(|failure| match failure {
-                super::store::StoreFailure::BeforeCommit(error)
-                | super::store::StoreFailure::CommitUnknown { error, .. } => error,
-            })
+        #[cfg(feature = "sqlite")]
+        let result = sqlite_cancel(self.store.as_ref(), || self.store.commit_tasks(commits)).await;
+        #[cfg(not(feature = "sqlite"))]
+        let result = self.store.commit_tasks(commits).await;
+        result.map(|_| ()).map_err(|failure| match failure {
+            StoreFailure::BeforeCommit(error) | StoreFailure::CommitUnknown { error, .. } => error,
+        })
     }
 
     /// No subscriber is normal for producer-only sites; the committed store write is authoritative.

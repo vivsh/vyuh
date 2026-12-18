@@ -59,15 +59,24 @@ async fn stale_snapshot(pool: &db::DbPool) -> Result<db::DbError, String> {
     Ok(error)
 }
 
-/// Only native BUSY_SNAPSHOT takes the SQLite fallback, not ordinary SQL errors.
-#[tokio::test]
-async fn native_retry_classification() -> Result<(), String> {
-    let (_dir, mut pool) = wal_pool().await?;
+fn sqlite_store(pool: &db::DbPool) -> Result<SqliteTaskStore, String> {
     let conf = TaskRegistry::new()
         .with_config(TaskConf::default())
         .and_then(|registry| registry.store_conf())
         .map_err(text_error)?;
-    let store = SqliteTaskStore::new(pool.as_sqlx().clone(), 32, Duration::from_secs(30), conf);
+    Ok(SqliteTaskStore::new(
+        pool.as_sqlx().clone(),
+        32,
+        Duration::from_secs(30),
+        conf,
+    ))
+}
+
+/// Only native BUSY_SNAPSHOT takes the SQLite fallback, not ordinary SQL errors.
+#[tokio::test]
+async fn native_retry_classification() -> Result<(), String> {
+    let (_dir, mut pool) = wal_pool().await?;
+    let store = sqlite_store(&pool)?;
     let stale = stale_snapshot(&pool).await?;
     assert!(store.retryable_conflict(&stale));
     assert!(retryable(&store, &stale.into()));
@@ -79,6 +88,58 @@ async fn native_retry_classification() -> Result<(), String> {
     assert_eq!(other.code(), "database_error");
     assert!(!store.retryable_conflict(&other));
     assert!(!retryable(&store, &other.into()));
+    Ok(())
+}
+
+/// Use native WAL errors and a third, successful response to detect excessive retries.
+#[tokio::test]
+async fn cancellation_retry_bound() -> Result<(), String> {
+    use crate::tasks::client::sqlite_cancel;
+
+    for conflicts in 1..=2 {
+        let (_dir, pool) = wal_pool().await?;
+        let store = sqlite_store(&pool)?;
+        let mut failures = Vec::new();
+        for _ in 0..conflicts {
+            let (_dir, probe) = wal_pool().await?;
+            failures.push(StoreFailure::BeforeCommit(
+                stale_snapshot(&probe).await?.into(),
+            ));
+        }
+        let mut attempts = 0;
+        let result = sqlite_cancel(&store, || {
+            attempts += 1;
+            std::future::ready(failures.pop().map_or(Ok(()), Err))
+        })
+        .await;
+        assert_eq!(attempts, 2);
+        if conflicts == 1 {
+            result.map_err(text_error)?;
+        } else {
+            assert!(matches!(result, Err(StoreFailure::BeforeCommit(
+                TaskRuntimeError::StoreError(ref error)
+            )) if store.retryable_conflict(error)));
+        }
+    }
+    Ok(())
+}
+
+/// Even a native 517 cannot justify replay after an uncertain acknowledgement.
+#[tokio::test]
+async fn cancellation_unknown_commit() -> Result<(), String> {
+    let (_dir, pool) = wal_pool().await?;
+    let store = sqlite_store(&pool)?;
+    let mut failure = Some(StoreFailure::CommitUnknown {
+        error: stale_snapshot(&pool).await?.into(),
+        prepared: (),
+    });
+    let result = crate::tasks::client::sqlite_cancel(&store, || {
+        std::future::ready(failure.take().map_or(Ok(()), Err))
+    })
+    .await;
+    assert!(matches!(result, Err(StoreFailure::CommitUnknown {
+        error: TaskRuntimeError::StoreError(ref error), ..
+    }) if store.retryable_conflict(error)));
     Ok(())
 }
 

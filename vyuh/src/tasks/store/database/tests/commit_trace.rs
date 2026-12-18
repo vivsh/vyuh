@@ -87,6 +87,17 @@ async fn cancellation_observation_trace() -> Result<(), String> {
         .cancel(context.record.id)
         .await
         .map_err(|e| e.to_string())?;
+    #[cfg(feature = "sqlite")]
+    {
+        assert_eq!(sample(&counter), 2, "one cancellation read and write");
+        site.site()
+            .tasks()
+            .cancel(context.record.id)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(sample(&counter), 1, "terminal task only needs a read");
+    }
+    #[cfg(not(feature = "sqlite"))]
     sample(&counter);
     assert!(observed.is_cancelled().await.map_err(|e| e.to_string())?);
     assert_eq!(sample(&counter), 1);
