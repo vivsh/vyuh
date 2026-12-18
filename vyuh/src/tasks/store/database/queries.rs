@@ -237,13 +237,7 @@ impl DbTaskStore {
         let page = apply_filter(db::from(&table), &table, &filter)
             .sort(table.created_at.desc())
             .sort(table.id.desc())
-            .page::<TaskRow, _>(
-                db::Pagination {
-                    page_num: filter.page,
-                    page_size: filter.per_page,
-                },
-                &mut pool,
-            )
+            .page::<TaskRow>(db::Pagination::new(filter.page, filter.per_page), &mut pool)
             .await?;
         Ok(crate::routes::Page::new(
             Self::into_records(page.items)?,

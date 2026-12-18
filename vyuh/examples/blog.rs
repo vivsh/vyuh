@@ -663,13 +663,7 @@ async fn list_users(
     let table = User::table();
     let users = db::from(&table)
         .sort(table.created_at.desc())
-        .page::<User, _>(
-            db::Pagination {
-                page_num: page.page,
-                page_size: page.per_page,
-            },
-            &mut db,
-        )
+        .page::<User>(db::Pagination::new(page.page, page.per_page), &mut db)
         .await?;
     Ok(Json(users.map(UserOut::from)))
 }
@@ -895,13 +889,7 @@ async fn query_posts(
         scope.filter(table.published.eq(db::val(true)))
     };
     Ok(scope
-        .page::<PostWithAuthor, _>(
-            db::Pagination {
-                page_num: page.page,
-                page_size: page.per_page,
-            },
-            db,
-        )
+        .page::<PostWithAuthor>(db::Pagination::new(page.page, page.per_page), db)
         .await?)
 }
 
